@@ -2,10 +2,12 @@
 
 import tomllib
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from kakuremino.models import EntityType
 
 DEFAULT_CONFIG_PATH = Path("~/.kakuremino/config.toml")
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -15,6 +17,20 @@ UserPath = Annotated[Path, AfterValidator(Path.expanduser), Field(validate_defau
 
 class ConfigError(Exception):
     """設定ファイルが読めない、または内容が正しくない。"""
+
+
+def check_token_format(value: str) -> str:
+    try:
+        tokens = {
+            value.format(type=t.value, num=n) for t in EntityType for n in (1, 2, 10, 11, 100, 1000)
+        }
+    except (LookupError, ValueError, AttributeError) as e:
+        raise ValueError("使えるのは {type} と {num} だけです") from e
+    if len(tokens) != len(EntityType) * 6:
+        raise ValueError("{type} と {num} の両方を入れてください")
+    if any(c.isspace() for t in tokens for c in t):
+        raise ValueError("空白や改行は使えません")
+    return value
 
 
 class _Section(BaseModel):
@@ -40,26 +56,33 @@ class OllamaConfig(_Section):
 
 
 class DetectConfig(_Section):
-    types: list[str] = [
-        "PERSON",
-        "ORG",
-        "ADDRESS",
-        "PHONE",
-        "EMAIL",
-        "POSTAL",
-        "AMOUNT",
-        "ID",
-        "URL",
-        "PROJECT",
+    types: list[EntityType] = [
+        EntityType.PERSON,
+        EntityType.ORG,
+        EntityType.ADDRESS,
+        EntityType.PHONE,
+        EntityType.EMAIL,
+        EntityType.POSTAL,
+        EntityType.AMOUNT,
+        EntityType.ID,
+        EntityType.URL,
+        EntityType.PROJECT,
     ]
+    prompt_file: str = ""
     chunk_chars: int = Field(default=1500, gt=0)
     chunk_overlap: int = Field(default=200, ge=0)
     dictionary_csv: UserPath = Path("~/.kakuremino/dictionary.csv")
     exclude_csv: UserPath = Path("~/.kakuremino/exclude.csv")
 
+    @model_validator(mode="after")
+    def _check_overlap(self) -> Self:
+        if self.chunk_overlap * 2 > self.chunk_chars:
+            raise ValueError("chunk_overlap は chunk_chars の半分以下にしてください")
+        return self
+
 
 class MaskConfig(_Section):
-    token_format: str = "[{type}_{num:03d}]"
+    token_format: Annotated[str, AfterValidator(check_token_format)] = "[{type}_{num:03d}]"
     numbers_mode: Literal["token", "scale", "magnitude", "keep"] = "token"
     add_instruction_header: bool = True
 

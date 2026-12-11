@@ -7,9 +7,11 @@ requires-python = ">=3.11"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 dependencies = [
+    "cryptography>=51.0.1",
     "httpx>=0.29.0",
     "ollama>=0.6.5",
     "pydantic>=2.14.4",
+    "streamlit>=1.68.0",
     "typer>=0.29.3",
 ]
 
@@ -25,7 +27,7 @@ packages = ["src/kakuremino"]
 
 [tool.ruff]
 line-length = 100
-src = ["src", "tests"]
+src = ["src", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
@@ -42,6 +44,7 @@ addopts = "-ra --strict-markers"
 
 [dependency-groups]
 dev = [
+    "faker>=40.69.0",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "ruff>=0.17.7",

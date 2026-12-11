@@ -1,0 +1,150 @@
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner, Result
+
+from kakuremino.cli import app
+
+runner = CliRunner()
+TEXT = "山田商店\r\nsato@example.com 03-1234-5678 1,000円\r\n"
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    (tmp_path / "c.toml").write_text(
+        f'[store]\nsession_dir = "{tmp_path}/s"\n'
+        f'[detect]\ndictionary_csv = "{tmp_path}/d.csv"\nexclude_csv = "{tmp_path}/x.csv"\n'
+        '[ollama]\nhost = "http://192.0.2.1:1"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "d.csv").write_text("山田商店,ORG\n", encoding="utf-8")
+    (tmp_path / "in.md").write_bytes(TEXT.encode())
+    return tmp_path
+
+
+def run(work: Path, *args: str, stdin: str | None = None) -> Result:
+    return runner.invoke(
+        app,
+        [*args, "--config", str(work / "c.toml")],
+        input=stdin,
+        env={"KP": "pw"},
+    )
+
+
+def mask(work: Path, *args: str, stdin: str | None = None) -> Result:
+    return run(
+        work,
+        "mask",
+        str(work / "in.md"),
+        "--out",
+        str(work / "out.md"),
+        "--session-pass-env",
+        "KP",
+        "--no-llm",
+        *args,
+        stdin=stdin,
+    )
+
+
+def session_id(result: Result) -> str:
+    return result.output.rsplit("セッションID: ", 1)[1].strip()
+
+
+def test_mask_and_restore(work: Path) -> None:
+    result = mask(work, "--yes")
+    assert result.exit_code == 0, result.output
+    out = (work / "out.md").read_bytes().decode()
+    assert out.endswith("[ORG_001]\r\n[EMAIL_001] [PHONE_001] [AMOUNT_001]\r\n")
+
+    (work / "reply.md").write_bytes(out.split("\n\n", 1)[1].encode())
+    restored = run(
+        work,
+        "restore",
+        str(work / "reply.md"),
+        "--session",
+        session_id(result),
+        "--out",
+        str(work / "back.md"),
+        "--session-pass-env",
+        "KP",
+    )
+    assert restored.exit_code == 0, restored.output
+    assert (work / "back.md").read_bytes() == TEXT.encode()
+
+    sid = session_id(result)
+    assert sid in run(work, "sessions", "list").output
+    assert run(work, "sessions", "delete", sid, "--yes").exit_code == 0
+    assert sid not in run(work, "sessions", "list").output
+
+
+def test_review_can_be_declined(work: Path) -> None:
+    result = mask(work, stdin="n\n")
+    assert result.exit_code == 1
+    assert sorted(p.name for p in work.iterdir()) == ["c.toml", "d.csv", "in.md"]
+
+
+def test_review_file_is_applied(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dump = work / "det.json"
+
+    def confirm(*_: object, **__: object) -> bool:
+        rows = json.loads(dump.read_text(encoding="utf-8"))
+        for row in rows:
+            row["enabled"] = row["type"] != "ORG"
+        dump.write_text(json.dumps(rows), encoding="utf-8")
+        return True
+
+    monkeypatch.setattr("typer.confirm", confirm)
+    assert mask(work, "--dump-detections", str(dump)).exit_code == 0
+    assert "山田商店" in (work / "out.md").read_text(encoding="utf-8")
+    assert dump.exists()
+
+
+def test_incomplete_detection_stops_unattended_run(work: Path) -> None:
+    # 接続先が許可されていないので、LLM は使えない
+    result = run(
+        work,
+        "mask",
+        str(work / "in.md"),
+        "--out",
+        str(work / "out.md"),
+        "--session-pass-env",
+        "KP",
+        "--yes",
+    )
+    assert result.exit_code == 1
+    assert not (work / "out.md").exists()
+
+
+def test_leak_stops_output(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("kakuremino.cli.find_leaks", lambda _, m: m)
+    assert mask(work, "--yes").exit_code == 1
+    assert not (work / "out.md").exists()
+
+
+@pytest.mark.parametrize("args", [["--numbers", "x"], ["--out", "in.md"]])
+def test_bad_options(work: Path, args: list[str]) -> None:
+    args = [str(work / a) if a.endswith(".md") else a for a in args]
+    assert mask(work, "--yes", *args).exit_code == 2
+    assert (work / "in.md").read_bytes() == TEXT.encode()
+
+
+def test_unsupported_file(work: Path) -> None:
+    (work / "in.pdf").touch()
+    result = run(work, "mask", str(work / "in.pdf"), "--out", str(work / "o"), "--yes")
+    assert result.exit_code == 2
+
+
+def test_missing_password(work: Path) -> None:
+    result = run(
+        work,
+        "mask",
+        str(work / "in.md"),
+        "--out",
+        str(work / "o.md"),
+        "--session-pass-env",
+        "NOPE",
+        "--no-llm",
+        "--yes",
+    )
+    assert result.exit_code == 2

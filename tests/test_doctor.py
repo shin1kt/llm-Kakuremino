@@ -39,10 +39,8 @@ def test_ollama_not_running() -> None:
 
 
 def test_remote_host_is_never_contacted() -> None:
-    def fetch(_: OllamaConfig) -> list[str]:
-        raise AssertionError("接続してはいけない")
-
-    assert statuses(check_ollama(OllamaConfig(host="http://192.0.2.1:11434"), fetch)) == [Status.NG]
+    # 本物のクライアントで試す。接続しようとすれば conftest の監視に引っかかる
+    assert statuses(check_ollama(OllamaConfig(host="http://192.0.2.1:11434"))) == [Status.NG]
 
 
 def test_remote_host_warns_when_allowed() -> None:

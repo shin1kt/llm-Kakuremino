@@ -11,6 +11,7 @@ timeout_sec = 120
 
 [detect]
 types = ["PERSON","ORG","ADDRESS","PHONE","EMAIL","POSTAL","AMOUNT","ID","URL","PROJECT"]
+prompt_file = ""         # 空なら同梱のプロンプトを使う
 chunk_chars = 1500
 chunk_overlap = 200
 dictionary_csv = "~/.kakuremino/dictionary.csv"

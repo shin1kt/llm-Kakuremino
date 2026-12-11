@@ -1,12 +1,29 @@
 """CLI エントリポイント。"""
 
+import json
+import os
+import subprocess
+from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
+from pydantic import ValidationError
 
-from kakuremino.config import ConfigError, load_config
+from kakuremino import workflow
+from kakuremino.config import Config, ConfigError, MaskConfig, load_config
+from kakuremino.detect import detect_all
+from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.doctor import Status, run_checks
+from kakuremino.files import DecodeError, decode_text, write_private
+from kakuremino.mask.masker import instruction, mask_text
+from kakuremino.models import SOURCE_LABELS, TYPE_LABELS
+from kakuremino.normalize import nfkc
+from kakuremino.restore.restorer import restore_text
+from kakuremino.review import Review, review
+from kakuremino.store.crypto import WrongPasswordError
+from kakuremino.store.session import SessionError, SessionStore
+from kakuremino.verify.leak_check import find_leaks
 
 # 例外時にローカル変数（原文を含みうる）を画面に出さない
 app = typer.Typer(
@@ -14,37 +31,257 @@ app = typer.Typer(
     no_args_is_help=True,
     pretty_exceptions_show_locals=False,
 )
+sessions_app = typer.Typer(help="保存した対応表を管理する。", no_args_is_help=True)
+app.add_typer(sessions_app, name="sessions")
 
 _COLORS = {
     Status.OK: typer.colors.GREEN,
     Status.WARN: typer.colors.YELLOW,
     Status.NG: typer.colors.RED,
 }
+TEXT_SUFFIXES = {".txt", ".md"}
+
+ConfigOption = Annotated[
+    Path | None,
+    typer.Option("--config", help="設定ファイル（既定: ~/.kakuremino/config.toml）"),
+]
+PassEnvOption = Annotated[
+    str | None, typer.Option(help="合言葉を入れた環境変数の名前（省略すると入力を求める）")
+]
+
+
+def _fail(message: str, code: int = 1) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code)
+
+
+def _load_config(path: Path | None) -> Config:
+    try:
+        return load_config(path)
+    except ConfigError as e:
+        _fail(str(e), 2)
+
+
+def _read_text(path: Path) -> str:
+    if path.suffix.lower() not in TEXT_SUFFIXES:
+        _fail(f"いま読めるのは {', '.join(sorted(TEXT_SUFFIXES))} だけです: {path.name}", 2)
+    try:
+        return decode_text(path.read_bytes())
+    except (OSError, DecodeError) as e:
+        _fail(f"ファイルを読めません: {path.name}（{e}）", 2)
+
+
+def _write(path: Path, data: bytes) -> None:
+    try:
+        write_private(path, data)
+    except OSError as e:
+        _fail(f"書き込めません: {path}（{e.strerror}）", 2)
+
+
+def _password(env: str | None, confirm: bool) -> str:
+    if env:
+        value = os.environ.get(env, "")
+        if not value:
+            _fail(f"環境変数 {env} に合言葉が入っていません", 2)
+        return value
+    return str(typer.prompt("合言葉", hide_input=True, confirmation_prompt=confirm))
 
 
 @app.callback()
 def main() -> None:
-    # コマンドが1つだけでもサブコマンドとして扱わせるために必要
     pass
 
 
 @app.command()
-def doctor(
-    config: Annotated[
-        Path | None, typer.Option(help="設定ファイル（既定: ~/.kakuremino/config.toml）")
-    ] = None,
-) -> None:
+def doctor(config: ConfigOption = None) -> None:
     """動作環境（Ollama・モデル・Tesseract）を確認する。"""
-    try:
-        cfg = load_config(config)
-    except ConfigError as e:
-        typer.echo(str(e), err=True)
-        raise typer.Exit(2) from None
-
-    checks = run_checks(cfg)
+    checks = run_checks(_load_config(config))
     for c in checks:
-        typer.echo(
-            f"{typer.style(f'[{c.status.value}]', fg=_COLORS[c.status])} {c.name}: {c.detail}"
-        )
+        label = typer.style(f"[{c.status.value}]", fg=_COLORS[c.status])
+        typer.echo(f"{label} {c.name}: {c.detail}")
     if any(c.status is Status.NG for c in checks):
         raise typer.Exit(1)
+
+
+@app.command()
+def ui(
+    config: ConfigOption = None,
+    port: Annotated[int, typer.Option(help="ポート番号")] = 8501,
+) -> None:
+    """画面（ブラウザ）を起動する。"""
+    from kakuremino.ui.launch import command
+
+    _load_config(config)  # 設定の間違いは起動前に知らせる
+    try:
+        raise typer.Exit(subprocess.run(command(config, port)).returncode)
+    except KeyboardInterrupt:
+        raise typer.Exit(0) from None
+
+
+def _dump(result: Review) -> bytes:
+    rows = [
+        {
+            "text": c.text,
+            "type": c.type.value,
+            "source": c.source.value,
+            "count": c.count,
+            "enabled": c.enabled,
+        }
+        for c in result.candidates
+    ]
+    return json.dumps(rows, ensure_ascii=False, indent=2).encode() + b"\n"
+
+
+def _read_disabled(path: Path) -> set[str]:
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        return {nfkc(r["text"]) for r in rows if r["enabled"] is False}
+    except (OSError, ValueError, KeyError, TypeError):
+        _fail(f"検出結果のファイルを読めません: {path}", 2)
+
+
+@app.command()
+def mask(
+    input_file: Annotated[Path, typer.Argument(metavar="INPUT", help="元の資料（.txt / .md）")],
+    out: Annotated[Path, typer.Option(help="マスク済みテキストの出力先")],
+    dump_detections: Annotated[
+        Path | None, typer.Option(help="検出結果（JSON）の出力先。原文の語句を含む")
+    ] = None,
+    session_pass_env: PassEnvOption = None,
+    model: Annotated[str | None, typer.Option(help="使うモデル")] = None,
+    numbers: Annotated[
+        str | None, typer.Option(help="数字のあつかい（token / scale / magnitude / keep）")
+    ] = None,
+    no_llm: Annotated[bool, typer.Option("--no-llm", help="LLMを使わずにさがす")] = False,
+    yes: Annotated[bool, typer.Option("--yes", help="検出結果の確認を省略する")] = False,
+    config: ConfigOption = None,
+) -> None:
+    """資料の秘匿情報にミノをかぶせる。"""
+    cfg = _load_config(config)
+    if model:
+        cfg.ollama.model = model
+    if numbers:
+        try:
+            cfg.mask = MaskConfig.model_validate({**cfg.mask.model_dump(), "numbers_mode": numbers})
+        except ValidationError:
+            _fail("--numbers は token / scale / magnitude / keep のどれかです", 2)
+    text = _read_text(input_file)
+    if any(out.resolve() == p.resolve() for p in (input_file, dump_detections) if p):
+        _fail("出力先がほかのファイルと同じです", 2)
+    password = _password(session_pass_env, confirm=True)
+
+    try:
+        dictionary = load_dictionary(cfg.detect.dictionary_csv)
+        excludes = load_excludes(cfg.detect.exclude_csv)
+    except (OSError, DecodeError) as e:
+        _fail(f"辞書を読めません（{e}）", 2)
+    detection = detect_all(
+        text,
+        cfg,
+        dictionary,
+        excludes,
+        use_llm=not no_llm,
+        progress=lambda done, total: typer.echo(f"さがしています… {done}/{total}", err=True),
+    )
+    for warning in detection.warnings:
+        typer.secho(f"注意: {warning}", fg=typer.colors.RED, err=True)
+    if detection.warnings and yes:
+        _fail("検出が不完全なため中止しました。--yes を外すか、--no-llm を付けてください")
+
+    result = review(text, detection.spans, set())
+    for c in result.candidates:
+        typer.echo(
+            f"  {TYPE_LABELS[c.type]}\t{c.text!r}\t{SOURCE_LABELS[c.source]}\t{c.count}か所",
+            err=True,
+        )
+    if dump_detections:
+        _write(dump_detections, _dump(result))
+    if not yes:
+        review_file = dump_detections or out.with_name(out.name + ".detections.json")
+        _write(review_file, _dump(result))
+        typer.echo(
+            f"\n検出結果を {review_file} に書き出しました（原文の語句を含みます）。\n"
+            '見落としがないか確かめてください。マスクしない語は "enabled" を false にして'
+            "保存してから進んでください。",
+            err=True,
+        )
+        proceed = typer.confirm("ミノをかぶせますか？", err=True)
+        disabled = _read_disabled(review_file) if proceed else set()
+        if dump_detections is None:
+            review_file.unlink(missing_ok=True)
+        if not proceed:
+            _fail("中止しました")
+        result = review(text, detection.spans, disabled)
+
+    masked = mask_text(text, result.spans, cfg.mask)
+    if leaks := find_leaks(masked.text, masked.mappings):
+        tokens = "、".join(m.token for m in leaks)
+        _fail(f"もれチェックに失敗しました。元の語が本文に残っています: {tokens}")
+
+    # 対応表がないと元に戻せないので、先に保存する
+    session = workflow.make_session(masked, cfg, [input_file.name])
+    store = SessionStore(cfg.store.session_dir)
+    try:
+        store.save(session, password)
+    except (OSError, SessionError):
+        _fail("対応表を保存できませんでした")
+    header = instruction(cfg.mask) if cfg.mask.add_instruction_header else ""
+    _write(out, (header + masked.text).encode())
+    typer.echo(f"{len(masked.mappings)}種類の語にミノをかぶせました: {out}")
+    typer.echo(f"セッションID: {session.session_id}")
+
+
+@app.command()
+def restore(
+    input_file: Annotated[Path, typer.Argument(metavar="INPUT", help="AIの返事（.txt / .md）")],
+    session: Annotated[str, typer.Option(help="セッションID")],
+    out: Annotated[Path, typer.Option(help="復元したテキストの出力先")],
+    session_pass_env: PassEnvOption = None,
+    config: ConfigOption = None,
+) -> None:
+    """AIの返事からミノを脱がせる。"""
+    cfg = _load_config(config)
+    text = _read_text(input_file)
+    password = _password(session_pass_env, confirm=False)
+    try:
+        loaded = SessionStore(cfg.store.session_dir).load(session, password)
+    except (SessionError, WrongPasswordError) as e:
+        _fail(str(e))
+    factor: Decimal | None = workflow.scale_factor(loaded)
+    report = restore_text(text, loaded.mappings, factor)
+    _write(out, report.text.encode())
+    typer.echo(f"{report.restored}か所を元にもどしました: {out}")
+    for label, items in (
+        ("書き方がゆれていたトークン", report.fuzzy),
+        ("要確認：対応表にないトークン", report.unknown),
+        ("要確認：元に戻せない表記", report.irreversible),
+        ("参考：使われなかったトークン", report.unused),
+        ("参考：割り戻した金額", [f"{a} → {b}" for a, b in report.estimates]),
+    ):
+        if items:
+            typer.echo(f"{label}: {'、'.join(items)}")
+
+
+@sessions_app.command("list")
+def sessions_list(config: ConfigOption = None) -> None:
+    """対応表の一覧を表示する。"""
+    for info in SessionStore(_load_config(config).store.session_dir).list():
+        when = info.created_at.strftime("%Y-%m-%d %H:%M")
+        typer.echo(f"{info.session_id}  {when}  {info.count}件  {info.memo}")
+
+
+@sessions_app.command("delete")
+def sessions_delete(
+    session_id: str,
+    yes: Annotated[bool, typer.Option("--yes", help="確認を省略する")] = False,
+    config: ConfigOption = None,
+) -> None:
+    """対応表を削除する（元に戻せなくなる）。"""
+    store = SessionStore(_load_config(config).store.session_dir)
+    if not yes:
+        typer.confirm("削除すると、この対応表では元に戻せなくなります。よいですか？", abort=True)
+    try:
+        store.delete(session_id)
+    except SessionError as e:
+        _fail(str(e))
+    typer.echo("削除しました")

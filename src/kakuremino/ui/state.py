@@ -1,0 +1,96 @@
+"""画面の状態（st.session_state）の管理。"""
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import streamlit as st
+from pydantic import ValidationError
+
+from kakuremino.config import Config
+from kakuremino.mask.masker import MaskResult
+from kakuremino.models import EntityType, Session, Span
+from kakuremino.restore.report import RestoreReport
+from kakuremino.store.session import SessionStore
+
+
+@dataclass
+class MaskState:
+    stage: Literal["input", "review", "result"] = "input"
+    text: str = ""
+    file_name: str = ""
+    spans: list[Span] = field(default_factory=list)
+    disabled: set[str] = field(default_factory=set)
+    warnings: list[str] = field(default_factory=list)
+    result: MaskResult | None = None
+    # 「ミノをかぶせる」のたびに作り、保存するまではここにだけある
+    session: Session | None = None
+    saved: bool = False
+
+
+@dataclass
+class RestoreState:
+    session: Session | None = None
+    # どの選択肢で開いたか。選び直したら session を捨てる
+    opened: str = ""
+    report: RestoreReport | None = None
+
+
+def mask() -> MaskState:
+    value = st.session_state.mask_state
+    assert isinstance(value, MaskState)
+    return value
+
+
+def restore() -> RestoreState:
+    value = st.session_state.restore_state
+    assert isinstance(value, RestoreState)
+    return value
+
+
+def store(config: Config) -> SessionStore:
+    return SessionStore(config.store.session_dir)
+
+
+def init(config: Config) -> None:
+    defaults: dict[str, Any] = {
+        "mask_state": MaskState(),
+        "restore_state": RestoreState(),
+        "set_host": config.ollama.host,
+        "set_model": config.ollama.model,
+        "set_prompt": config.detect.prompt_file,
+        "set_chunk": config.detect.chunk_chars,
+        "set_format": config.mask.token_format,
+        "set_numbers": config.mask.numbers_mode,
+        "set_header": config.mask.add_instruction_header,
+        **{f"set_type_{t.value}": t in config.detect.types for t in EntityType},
+    }
+    for key, value in defaults.items():
+        # 代入しなおすと、画面に出ていない間もウィジェットの値が消えない
+        st.session_state[key] = st.session_state.get(key, value)
+
+
+def current_config(base: Config) -> Config:
+    """画面で変えた設定を反映する。正しくない値があれば、その項目だけ元のままにする。"""
+    s = st.session_state
+    changes: dict[str, dict[str, Any]] = {
+        "ollama": {"host": s.set_host, "model": s.set_model},
+        "detect": {
+            "prompt_file": s.set_prompt,
+            "types": [t for t in EntityType if s[f"set_type_{t.value}"]],
+            "chunk_chars": s.set_chunk,
+            "chunk_overlap": min(base.detect.chunk_overlap, s.set_chunk // 2),
+        },
+        "mask": {"numbers_mode": s.set_numbers, "add_instruction_header": s.set_header},
+    }
+    data = base.model_dump()
+    for section, values in changes.items():
+        data[section] |= values
+    config = Config.model_validate(data)
+    data["mask"]["token_format"] = s.set_format
+    try:
+        config = Config.model_validate(data)
+    except ValidationError:
+        s.format_error = "トークンの形には {type} と {num} の両方を入れてください（空白は不可）"
+    else:
+        s.format_error = ""
+    return config
