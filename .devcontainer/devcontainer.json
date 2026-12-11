@@ -1,0 +1,60 @@
+{
+  "name": "kakuremino",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "vscode",
+  "init": true,
+
+  // .env が無いと docker run が失敗するため、起動前にホスト側で雛形から作る
+  "initializeCommand": "sh .devcontainer/init-env.sh",
+  "runArgs": [
+    "--env-file", "${localWorkspaceFolder}/.devcontainer/.env",
+    "--add-host=host.docker.internal:host-gateway"
+  ],
+
+  // Claude のログイン情報・設定をコンテナの作り直し後も残す
+  "mounts": ["source=kakuremino-claude,target=/home/vscode/.claude,type=volume"],
+
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
+    "TZ": "Asia/Tokyo",
+    // macOS 側の .venv と混ざらないよう、仮想環境はワークスペースの外に置く
+    "UV_PROJECT_ENVIRONMENT": "/home/vscode/.venv",
+    // GitHub への git 認証は常に GH_TOKEN（gh 経由）を使う。
+    // ホストからコピーされる .gitconfig の macOS 用設定より優先させるため環境変数で指定する
+    "GIT_CONFIG_COUNT": "3",
+    "GIT_CONFIG_KEY_0": "credential.https://github.com.helper",
+    "GIT_CONFIG_VALUE_0": "",
+    "GIT_CONFIG_KEY_1": "credential.https://github.com.helper",
+    "GIT_CONFIG_VALUE_1": "!gh auth git-credential",
+    "GIT_CONFIG_KEY_2": "url.https://github.com/.insteadOf",
+    "GIT_CONFIG_VALUE_2": "git@github.com:"
+  },
+
+  "postCreateCommand": "bash .devcontainer/post-create.sh",  // 作成時のみ
+  "postStartCommand": "bash .devcontainer/post-start.sh",    // コンテナ起動のたび
+  "postAttachCommand": "bash .devcontainer/update-claude.sh", // 開くたび
+  "waitFor": "postStartCommand",
+
+  "forwardPorts": [8501],
+  "portsAttributes": {
+    "8501": { "label": "Streamlit" },
+    // ホストの Ollama とポートが衝突するので転送しない
+    "11434": { "label": "Ollama", "onAutoForward": "ignore" }
+  },
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "anthropic.claude-code",
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "ms-python.mypy-type-checker",
+        "tamasfe.even-better-toml"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/home/vscode/.venv/bin/python",
+        "python.testing.pytestEnabled": true
+      }
+    }
+  }
+}

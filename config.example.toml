@@ -1,0 +1,32 @@
+# カクレミノの設定ファイルの雛形。
+# ~/.kakuremino/config.toml にコピーして編集する（省略した項目は既定値になる）。
+
+[ollama]
+host = "http://127.0.0.1:11434"
+allow_remote = false     # true にすると localhost 以外の Ollama を許可する（原文が PC の外に出るので注意）
+model = "qwen3:8b"
+think = false
+concurrency = 2
+timeout_sec = 120
+
+[detect]
+types = ["PERSON","ORG","ADDRESS","PHONE","EMAIL","POSTAL","AMOUNT","ID","URL","PROJECT"]
+chunk_chars = 1500
+chunk_overlap = 200
+dictionary_csv = "~/.kakuremino/dictionary.csv"
+exclude_csv = "~/.kakuremino/exclude.csv"
+
+[mask]
+token_format = "[{type}_{num:03d}]"
+numbers_mode = "token"   # token | scale | magnitude | keep
+add_instruction_header = true
+
+[pdf]
+scan_text_threshold = 20
+ocr_engine = "tesseract" # tesseract | ollama_vision
+ocr_vision_model = "qwen2.5vl:7b"
+min_font_size = 4
+
+[store]
+session_dir = "~/.kakuremino/sessions"
+auto_delete_days = 0     # 0 = 自動削除しない

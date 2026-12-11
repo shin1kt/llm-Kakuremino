@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>カクレミノ 復元画面</title>
+</head>
+<body>
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@400;500;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#F6F4EE}
+a{color:#2F6B4F}a:hover{color:#1F4D38}
+</style>
+<div style="min-height: 100vh; background: #F6F4EE; color: #2A2824; font-family: 'Zen Maru Gothic', sans-serif">
+<header style="display: flex; flex-wrap: wrap; align-items: center; gap: 24px; padding: 14px 32px; background: #FFFFFF; border-bottom: 1px solid #E4DFD3">
+<div style="display: flex; align-items: center; gap: 10px">
+<svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true"><path d="M20 4 C30 4 35 14 36 34 L4 34 C5 14 10 4 20 4Z" fill="#E8C872" stroke="#B8922F" stroke-width="1.5"></path><path d="M12 14 L9 34 M17 12 L15 34 M23 12 L25 34 M28 14 L31 34" stroke="#B8922F" stroke-width="1.2" fill="none"></path><ellipse cx="20" cy="20" rx="8" ry="6" fill="#FFF8E6"></ellipse><circle cx="17" cy="20" r="1.4" fill="#2A2824"></circle><circle cx="23" cy="20" r="1.4" fill="#2A2824"></circle><circle cx="14.5" cy="22.5" r="1.3" fill="#F4A3A8"></circle><circle cx="25.5" cy="22.5" r="1.3" fill="#F4A3A8"></circle></svg>
+<div style="display: flex; flex-direction: column">
+<span style="font-size: 20px; font-weight: 700; letter-spacing: 0.04em">カクレミノ</span>
+<span style="font-size: 11px; color: #5F5B52">だいじな情報に、ミノをかぶせて。</span>
+</div>
+</div>
+<nav aria-label="メニュー" style="display: flex; flex-wrap: wrap; gap: 6px; flex-grow: 1">
+<a href="01_マスク.html" style="padding: 8px 18px; border-radius: 999px; color: #2A2824; text-decoration: none; font-size: 14px">マスク</a>
+<a href="03_復元.html" aria-current="page" style="padding: 8px 18px; border-radius: 999px; background: #2F6B4F; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 700">復元</a>
+<a href="04_辞書と設定.html" style="padding: 8px 18px; border-radius: 999px; color: #2A2824; text-decoration: none; font-size: 14px">辞書・設定</a>
+<a href="04_辞書と設定.html" style="padding: 8px 18px; border-radius: 999px; color: #2A2824; text-decoration: none; font-size: 14px">セッション</a>
+</nav>
+<div style="display: flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px; background: #EAF4EE; font-size: 12px; color: #1E5E3A"><span style="width: 8px; height: 8px; border-radius: 50%; background: #2F8F5B"></span>Ollama 接続中 · qwen3:8b · ローカル</div>
+</header>
+
+<main style="max-width: 1376px; margin: 0 auto; padding: 24px 32px 48px; box-sizing: border-box">
+<h1 style="margin: 0 0 4px; font-size: 22px">ミノを脱がせる</h1>
+<p style="margin: 0 0 20px; font-size: 14px; color: #5F5B52">クラウドAIの返事をはりつけると、トークンを元の言葉にもどします。ここではAIは使いません。</p>
+
+<div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start">
+<section style="flex: 1 1 280px; max-width: 320px; background: #FFFFFF; border: 1px solid #E4DFD3; border-radius: 20px; padding: 20px">
+<h2 style="margin: 0 0 12px; font-size: 15px">どの対応表で戻す？</h2>
+<ul style="list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 8px">
+<li><button type="button" aria-pressed="true" style="width: 100%; text-align: left; padding: 12px 14px; border-radius: 14px; border: 2px solid #2F6B4F; background: #EAF4EE; font-family: inherit; color: #2A2824; display: flex; flex-direction: column; gap: 2px"><span style="font-size: 14px; font-weight: 700">サクラ物産 見積書の要約</span><span style="font-size: 12px; color: #5F5B52">今日 10:21 · 14件</span></button></li>
+<li><button type="button" aria-pressed="false" style="width: 100%; text-align: left; padding: 12px 14px; border-radius: 14px; border: 1px solid #E4DFD3; background: #FFFFFF; font-family: inherit; color: #2A2824; display: flex; flex-direction: column; gap: 2px"><span style="font-size: 14px">11月定例 議事録</span><span style="font-size: 12px; color: #5F5B52">12/8 · 32件</span></button></li>
+<li><button type="button" aria-pressed="false" style="width: 100%; text-align: left; padding: 12px 14px; border-radius: 14px; border: 1px solid #E4DFD3; background: #FFFFFF; font-family: inherit; color: #2A2824; display: flex; flex-direction: column; gap: 2px"><span style="font-size: 14px">採用面接メモ</span><span style="font-size: 12px; color: #5F5B52">12/2 · 9件</span></button></li>
+</ul>
+<label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #5F5B52">合言葉
+<input type="password" value="••••••••" style="min-height: 44px; border-radius: 12px; border: 1px solid #C9C2B2; padding: 0 14px; font-family: inherit; font-size: 15px; box-sizing: border-box">
+</label>
+<p style="margin: 10px 0 0; font-size: 12px; color: #1E5E3A">✓ 対応表をひらきました</p>
+</section>
+
+<div style="flex: 999 1 600px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px">
+<section style="background: #FFFFFF; border: 1px solid #E4DFD3; border-radius: 20px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+<h2 style="margin: 0; font-size: 15px">AIの返事</h2>
+<button type="button" style="min-height: 36px; padding: 0 14px; border-radius: 999px; border: 1px solid #C9C2B2; background: #FFFFFF; font-family: inherit; font-size: 12px; color: #2A2824">ファイルからよむ</button>
+</div>
+<div style="font-size: 14px; line-height: 2; padding: 16px; border-radius: 14px; background: #F6F4EE; min-height: 260px">
+<p style="margin: 0 0 8px"><strong>見積書の要約</strong></p>
+<p style="margin: 0 0 8px">・宛先：<span style="font-family: ui-monospace, monospace; font-size: 13px; color: #1F4E80">[ORG_001]</span>の<span style="font-family: ui-monospace, monospace; font-size: 13px; color: #8A2433">[PERSON_001]</span>様</p>
+<p style="margin: 0 0 8px">・案件：<span style="font-family: ui-monospace, monospace; font-size: 13px; color: #1F4E80">【PROJECT_001】</span></p>
+<p style="margin: 0 0 8px">・金額：<span style="font-family: ui-monospace, monospace; font-size: 13px; color: #8A4B0F">[AMOUNT_001]</span>（税別）、有効期限は2027年1月末</p>
+<p style="margin: 0 0 8px">・窓口：<span style="font-family: ui-monospace, monospace; font-size: 13px; color: #8A2433">**[PERSON_002]**</span>さん</p>
+<p style="margin: 0">・確認先：<span style="font-family: ui-monospace, monospace; font-size: 13px; color: #8A2433">[PERSON_009]</span>さんにも共有をおすすめします</p>
+</div>
+</section>
+
+<section style="background: #FFFFFF; border: 1px solid #E4DFD3; border-radius: 20px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+<h2 style="margin: 0; font-size: 15px">元にもどした結果</h2>
+<button type="button" style="min-height: 36px; padding: 0 16px; border-radius: 999px; border: none; background: #2F6B4F; color: #FFFFFF; font-family: inherit; font-size: 13px; font-weight: 700">コピーする</button>
+</div>
+<div style="font-size: 14px; line-height: 2; padding: 16px; border-radius: 14px; background: #F6F4EE; min-height: 260px">
+<p style="margin: 0 0 8px"><strong>見積書の要約</strong></p>
+<p style="margin: 0 0 8px">・宛先：<mark style="background: #DCE9F7; color: #1F4E80; border-radius: 6px; padding: 1px 4px">株式会社サクラ物産</mark>の<mark style="background: #FCE1E4; color: #8A2433; border-radius: 6px; padding: 1px 4px">田中一郎</mark>様</p>
+<p style="margin: 0 0 8px">・案件：<mark style="background: #DCE9F7; color: #1F4E80; border-radius: 6px; padding: 1px 4px">ひまわりプロジェクト</mark></p>
+<p style="margin: 0 0 8px">・金額：<mark style="background: #FDE7CF; color: #8A4B0F; border-radius: 6px; padding: 1px 4px">12,500,000円</mark>（税別）、有効期限は2027年1月末</p>
+<p style="margin: 0 0 8px">・窓口：<strong><mark style="background: #FCE1E4; color: #8A2433; border-radius: 6px; padding: 1px 4px">佐藤花子</mark></strong>さん</p>
+<p style="margin: 0">・確認先：<span style="background: #FFF1C2; color: #6B4A00; border: 1px solid #E0B43C; border-radius: 6px; padding: 1px 4px; font-family: ui-monospace, monospace; font-size: 13px">[PERSON_009]</span>さんにも共有をおすすめします</p>
+</div>
+</section>
+</div>
+
+<section style="background: #FFFFFF; border: 1px solid #E4DFD3; border-radius: 20px; padding: 20px">
+<h2 style="margin: 0 0 12px; font-size: 15px">もどしたレポート</h2>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px">
+<div style="padding: 14px 16px; border-radius: 14px; background: #EAF4EE; display: flex; flex-direction: column; gap: 4px"><span style="font-size: 26px; font-weight: 700; color: #1E5E3A">6か所</span><span style="font-size: 13px; color: #2A2824">元にもどしました（ゆれた書き方2件をふくむ：【PROJECT_001】、**[PERSON_002]**）</span></div>
+<div role="alert" style="padding: 14px 16px; border-radius: 14px; background: #FFF6DB; border: 1px solid #E0B43C; display: flex; flex-direction: column; gap: 4px"><span style="font-size: 15px; font-weight: 700; color: #6B4A00">要確認：対応表にないトークンが1件</span><span style="font-size: 13px; color: #2A2824; line-height: 1.6">[PERSON_009] はAIが作ったトークンです。元の言葉はないので、手で書きかえてください。</span></div>
+<div style="padding: 14px 16px; border-radius: 14px; background: #F6F4EE; display: flex; flex-direction: column; gap: 4px"><span style="font-size: 15px; font-weight: 700">使われなかったトークン 4件</span><span style="font-size: 13px; color: #5F5B52; line-height: 1.6">[ADDRESS_001]、[PHONE_001] など。返事に出てこなかっただけなので問題ありません。</span></div>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px">
+<button type="button" style="min-height: 44px; padding: 0 20px; border-radius: 999px; border: 1px solid #C9C2B2; background: #FFFFFF; font-family: inherit; font-size: 14px; color: #2A2824">テキスト（.md）で保存</button>
+<button type="button" style="min-height: 44px; padding: 0 20px; border-radius: 999px; border: 1px solid #C9C2B2; background: #FFFFFF; font-family: inherit; font-size: 14px; color: #2A2824">Wordファイルをもどす</button>
+</div>
+</section>
+</div>
+</div>
+</main>
+</div>
+</body>
+</html>

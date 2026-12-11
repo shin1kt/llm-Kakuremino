@@ -1,0 +1,22 @@
+# 秘密情報
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# その他
+.DS_Store
+.claude/settings.local.json
+
+# 実データ置き場（公開リポジトリのため、実資料は必ずここに置く）
+private/
