@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "ローカルLLMで秘匿情報をマスクし、クラウドAIの回答を手元で元に戻すアプリ（PoC）"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 dependencies = [
     "httpx>=0.29.0",
     "ollama>=0.6.5",

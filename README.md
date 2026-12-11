@@ -48,3 +48,7 @@ uv run pytest
 ## 注意
 
 マスク漏れはゼロにはなりません。クラウドAIに渡す前に、必ず人の目で確認してください。
+
+## ライセンス
+
+[GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0-only）
