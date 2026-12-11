@@ -6,10 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-import httpx
-import ollama
-
 from kakuremino.config import Config, OllamaConfig
+from kakuremino.ollama_client import OLLAMA_ERRORS, RemoteHostError, list_models
 
 CHECK_TIMEOUT_SEC = 5
 OCR_LANGS = ("jpn", "jpn_vert")
@@ -28,31 +26,14 @@ class Check:
     detail: str
 
 
-def list_models(cfg: OllamaConfig) -> list[str]:
-    """Ollama に入っているモデル名の一覧を返す。"""
-    # 環境変数のプロキシやリダイレクトで、localhost 以外へ通信が出ないようにする
-    client = ollama.Client(
-        host=cfg.host, timeout=CHECK_TIMEOUT_SEC, trust_env=False, follow_redirects=False
-    )
-    return [m.model for m in client.list().models if m.model]
-
-
 def check_ollama(
     cfg: OllamaConfig, fetch_models: Callable[[OllamaConfig], list[str]] = list_models
 ) -> list[Check]:
-    if not cfg.is_local and not cfg.allow_remote:
-        return [
-            Check(
-                "Ollama",
-                Status.NG,
-                f"接続先 {cfg.host} は localhost ではないため、接続しません。"
-                "意図した設定なら ollama.allow_remote = true にしてください",
-            )
-        ]
-
     try:
         models = fetch_models(cfg)
-    except (ConnectionError, httpx.HTTPError, ollama.ResponseError, ValueError):
+    except RemoteHostError as e:
+        return [Check("Ollama", Status.NG, str(e))]
+    except OLLAMA_ERRORS:
         return [
             Check(
                 "Ollama", Status.NG, f"{cfg.host} に接続できません。起動しているか確認してください"

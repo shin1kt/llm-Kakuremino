@@ -2,7 +2,7 @@
 
 資料の秘匿情報に**手元のPCだけで**ミノをかぶせ（マスク）、クラウドAIの回答からミノを脱がせる（復元）デスクトップ向けアプリです。名前の由来は昔話の「隠れ蓑」。
 
-> **PoC・開発中です。** 現在はフェーズ0（準備）まで。マスクと復元はまだ使えません。
+> **PoC・開発中です。** いま使えるのはテキスト（貼り付け・.txt・.md）だけです。
 
 - 検出は「辞書・正規表現・ローカルLLM（Ollama）」の3段構え
 - 通信先は手元の Ollama だけ
@@ -24,6 +24,24 @@ VS Code の Dev Container でも開発できます（Ollama はホスト側で�
 
 設定を変えるときは `config.example.toml` を `~/.kakuremino/config.toml` にコピーして編集します。
 
+## 使いかた
+
+```bash
+uv run kakuremino ui       # 画面を起動する（http://127.0.0.1:8501）
+```
+
+1. **マスク**：資料を貼り付けて「かくす言葉をさがす」→ 結果を確かめて「ミノをかぶせる」→ コピーしてクラウドAIへ
+2. **対応表をしまう**：合言葉を決めて保存する（忘れると元に戻せません）
+3. **復元**：AIの返事を貼り付けて「ミノを脱がせる」
+
+コマンドでも使えます。
+
+```bash
+uv run kakuremino mask input.md --out masked.md
+uv run kakuremino restore reply.md --session <セッションID> --out restored.md
+uv run kakuremino sessions list
+```
+
 ## 開発
 
 ```bash
@@ -38,8 +56,8 @@ uv run pytest
 ## ロードマップ
 
 - [x] フェーズ0：準備
-- [ ] フェーズ1：テキストのマスクと復元
-- [ ] フェーズ2：UI
+- [x] フェーズ1：テキストのマスクと復元
+- [x] フェーズ2：UI
 - [ ] フェーズ3：PDF（テキスト抽出）
 - [ ] フェーズ4：Word / Excel / PowerPoint
 - [ ] フェーズ5：マスク済みPDFの出力とOCR

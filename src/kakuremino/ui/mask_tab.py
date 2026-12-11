@@ -1,0 +1,308 @@
+"""マスクタブ。"""
+
+import streamlit as st
+
+from kakuremino import workflow
+from kakuremino.config import Config
+from kakuremino.detect import detect_all, find_everywhere
+from kakuremino.detect.dictionary import load_dictionary, load_excludes
+from kakuremino.files import DecodeError, decode_text
+from kakuremino.mask.masker import instruction, mask_text, maskable
+from kakuremino.models import SOURCE_LABELS, TYPE_LABELS, EntityType, Source
+from kakuremino.normalize import word_key, word_pattern
+from kakuremino.review import Review, review
+from kakuremino.store.session import SessionError
+from kakuremino.ui import components, settings_tab, state
+from kakuremino.verify.leak_check import find_leaks
+
+NUMBER_MODES = {
+    "token": "トークンに",
+    "scale": "比率だけ残す",
+    "magnitude": "桁だけ残す",
+    "keep": "そのまま",
+}
+
+
+def render(config: Config) -> None:
+    stage = state.mask().stage
+    if stage == "input":
+        _render_input(config)
+    elif stage == "review":
+        _render_review(config)
+    else:
+        _render_result(config)
+
+
+def _settings_panel(config: Config) -> None:
+    with components.card("mask1"):
+        st.markdown("**さがす設定**")
+        settings_tab.model_select(config, key="set_model_mask")
+        st.radio(
+            "数字のあつかい",
+            list(NUMBER_MODES),
+            format_func=NUMBER_MODES.__getitem__,
+            key="set_numbers",
+        )
+        if st.session_state.set_numbers == "magnitude":
+            st.caption("「桁だけ残す」にした数字は、あとで元に戻せません。")
+        st.caption("色の見かた")
+        components.pills(components.LEGEND)
+
+
+def _load_upload() -> None:
+    upload = st.session_state.upload
+    if upload is None:
+        return
+    try:
+        st.session_state.input_text = decode_text(upload.getvalue())
+        st.session_state.input_file = upload.name
+    except DecodeError as e:
+        st.session_state.upload_error = str(e)
+
+
+def _render_input(config: Config) -> None:
+    components.steps(1)
+    side, main = st.columns([1, 3], gap="medium")
+    with side:
+        _settings_panel(config)
+    with main, components.card("mask2"):
+        st.markdown("#### どの資料にミノをかぶせますか？")
+        st.file_uploader(
+            "ファイルからよむ（.txt / .md）",
+            type=["txt", "md"],
+            key="upload",
+            on_change=_load_upload,
+        )
+        if error := st.session_state.pop("upload_error", None):
+            st.error(error)
+        text = st.text_area("または、文章をはりつける", height=320, key="input_text")
+        if st.button("かくす言葉をさがす", type="primary", disabled=not text.strip()):
+            name = st.session_state.get("input_file", "")
+            _detect(text, name, config)
+
+
+def _detect(text: str, file_name: str, config: Config) -> None:
+    bar = st.progress(0.0, text="さがしています…")
+
+    def progress(done: int, total: int) -> None:
+        bar.progress(done / total, text=f"さがしています…（{done}/{total}）")
+
+    try:
+        dictionary = load_dictionary(config.detect.dictionary_csv)
+        excludes = load_excludes(config.detect.exclude_csv)
+    except (OSError, DecodeError):
+        st.error("辞書を読めません。「辞書・設定」で確認してください。")
+        return
+    detection = detect_all(text, config, dictionary, excludes, progress=progress)
+    # 同じ文章なら、手動での追加と ON/OFF を引きつぐ
+    old = state.mask()
+    same = old.text == text
+    manual = [s for s in old.spans if same and s.source is Source.MANUAL]
+    st.session_state.mask_state = state.MaskState(
+        stage="review",
+        text=text,
+        file_name=file_name,
+        spans=detection.spans + manual,
+        disabled=old.disabled if same else set(),
+        warnings=detection.warnings,
+    )
+    st.rerun()
+
+
+def _toggle(key: str) -> None:
+    state.mask().disabled ^= {key}
+
+
+def _add(word: str) -> None:
+    ms = state.mask()
+    word = word.strip()
+    if word_pattern(word) is None:
+        st.session_state.add_error = "文字を1つ以上入れてください。"
+        return
+    found = find_everywhere(ms.text, {word: (st.session_state.add_type, Source.MANUAL)})
+    if not found:
+        st.session_state.add_error = "その言葉は本文に見つかりません。"
+        return
+    # 手動で指定された種別を優先するため、同じ語の古い検出は置きかえる
+    keys = {word_key(s.text) for s in found}
+    ms.spans = [s for s in ms.spans if word_key(s.text) not in keys] + found
+    ms.disabled -= keys
+
+
+def _add_from_input() -> None:
+    _add(st.session_state.add_word)
+
+
+def _back_to_input() -> None:
+    ms = state.mask()
+    st.session_state.input_text = ms.text
+    ms.stage = "input"
+
+
+def _render_review(config: Config) -> None:
+    ms = state.mask()
+    components.steps(3)
+    for warning in ms.warnings:
+        st.error(warning, icon="⚠️")
+    reviewed = review(ms.text, maskable(ms.spans, config.mask), ms.disabled)
+
+    side, main, found = st.columns([2, 5, 3], gap="medium")
+    with side:
+        with components.card("mask3"):
+            st.markdown("**読みこんだ資料**")
+            st.caption(f"{ms.file_name or 'はりつけた文章'} · {len(ms.text):,}文字")
+            st.button("資料をえらびなおす", on_click=_back_to_input, width="stretch")
+            again = st.button("もう一度さがす", width="stretch")
+        _settings_panel(config)
+        if again:
+            _detect(ms.text, ms.file_name, config)
+    with main, components.card("mask4"):
+        st.markdown("#### いっしょにたしかめましょう")
+        st.caption("色つきの言葉をクリックでON/OFF · 文字をえらぶと追加できます")
+        components.review_text(ms.text, reviewed.spans, _toggle, _add)
+    with main:
+        st.caption(
+            "見落としがないか、最後にもう一度だけ見てね。ここでOFFにした語はクラウドに届きます。"
+        )
+        if st.button(f"ミノをかぶせる（{reviewed.enabled_count}種類）", type="primary"):
+            result = mask_text(ms.text, reviewed.spans, config.mask)
+            names = [ms.file_name] if ms.file_name else []
+            ms.result = result
+            ms.session = workflow.make_session(result, config, names)
+            ms.saved = False
+            state.sessions()[ms.session.session_id] = ms.session
+            ms.stage = "result"
+            st.rerun()
+    with found, components.card("mask5"):
+        _candidate_list(reviewed)
+
+
+def _candidate_list(reviewed: Review) -> None:
+    total = len(reviewed.candidates)
+    st.markdown(f"**見つけたもの**　{total}種類中 {reviewed.enabled_count}種類ON")
+    with st.container(height=400, border=False, key="found"):
+        if not total:
+            st.caption("何も見つかりませんでした。本文をよく確かめてください。")
+        for c in reviewed.candidates:
+            widget = f"on_{components.widget_id(c.key)}"
+            st.session_state[widget] = c.enabled
+            note = f"{TYPE_LABELS[c.type]} · {SOURCE_LABELS[c.source]} · {c.count}か所"
+            left, right = st.columns([5, 1], vertical_alignment="center")
+            left.text(f"{c.text}\n{note}" if c.enabled else f"{c.text}\n{note} · OFFにしました")
+            right.toggle(
+                f"{c.text}をマスク",
+                key=widget,
+                on_change=_toggle,
+                args=(c.key,),
+                label_visibility="collapsed",
+            )
+    st.markdown("**＋ 自分で追加する**")
+    st.selectbox(
+        "種類（本文でえらんで追加するときも使います）",
+        list(EntityType),
+        format_func=TYPE_LABELS.__getitem__,
+        key="add_type",
+    )
+    st.text_input("言葉", key="add_word")
+    st.button("追加する", on_click=_add_from_input, width="stretch")
+    if error := st.session_state.pop("add_error", None):
+        st.warning(error)
+
+
+def _back_to_review() -> None:
+    state.mask().stage = "review"
+
+
+def _start_over() -> None:
+    st.session_state.mask_state = state.MaskState()
+    st.session_state.input_text = ""
+    st.session_state.input_file = ""
+
+
+def _render_result(config: Config) -> None:
+    ms = state.mask()
+    result = ms.result
+    assert result is not None
+    components.steps(4)
+    leaks = find_leaks(result.text, result.mappings)
+    if leaks:
+        st.error(
+            f"もれチェックに失敗しました。{len(leaks)}種類の元の語が、本文に残っています。"
+            "このままクラウドAIに渡さず、レビューにもどって確かめてください。",
+            icon="🚨",
+        )
+        st.markdown("残っている語（マスクした別の場所では次のトークンになっています）：")
+        for m in leaks:
+            st.text(f"{m.original} → {m.token}")
+    else:
+        st.success(
+            f"ミノをかぶせました（{len(result.mappings)}種類）。"
+            "もれチェック：マスクした語は1件も残っていません。"
+        )
+
+    main, side = st.columns([5, 3], gap="medium")
+    with main, components.card("mask6"):
+        st.markdown("#### クラウドAIにわたすテキスト")
+        st.checkbox("先頭に「トークンはそのまま残してね」という注意書きをつける", key="set_header")
+        header = instruction(config.mask) if st.session_state.set_header else ""
+        text = header + result.text
+        st.code(text, language=None, wrap_lines=True, height=420)
+        st.caption("右上のボタンでコピーできます。")
+        st.download_button(
+            "マスク済みテキスト（.md）でもらう",
+            text.encode(),
+            file_name="masked.md",
+            mime="text/markdown",
+            on_click="ignore",
+        )
+    with side:
+        with components.card("mask7"):
+            _save_form(config)
+        with st.expander("対応表のなかみ"):
+            show = st.toggle("元の語を見る")
+            st.dataframe(
+                [
+                    {"トークン": m.token, "元の語": m.original if show else "●●●●"}
+                    for m in result.mappings
+                ],
+                hide_index=True,
+            )
+    left, right = st.columns(2)
+    left.button("← レビューにもどる", on_click=_back_to_review)
+    if ms.saved:
+        right.button("つぎの資料へ", on_click=_start_over)
+    else:
+        with right.popover("つぎの資料へ"):
+            st.warning("対応表がまだ保存されていません。画面を閉じると、元に戻せなくなります。")
+            st.button("保存せずにつぎへ", on_click=_start_over)
+
+
+def _save_form(config: Config) -> None:
+    ms = state.mask()
+    st.markdown("**ミノの対応表をしまう**")
+    if ms.saved:
+        st.success("対応表を保存しました。「復元」で使えます。")
+        return
+    st.caption("あとで元に戻すための鍵です。このPCの中に、暗号化して保存します。")
+    with st.form("save_form", clear_on_submit=True, border=False):
+        password = st.text_input("合言葉（パスワード）", type="password")
+        confirm = st.text_input("合言葉をもう一度", type="password")
+        memo = st.text_input("メモ（どの作業か）")
+        st.caption("メモは暗号化されません。秘密の言葉は書かないでください。")
+        submitted = st.form_submit_button("対応表を保存", type="primary", width="stretch")
+    st.caption("合言葉を忘れると、元に戻せなくなります。")
+    if not submitted:
+        return
+    if not password:
+        st.error("合言葉を入れてください。")
+    elif password != confirm:
+        st.error("合言葉が一致しません。")
+    else:
+        assert ms.session is not None
+        try:
+            state.store(config).save(ms.session, password, memo.strip())
+        except (OSError, SessionError):
+            st.error("対応表を保存できませんでした。")
+            return
+        ms.saved = True
+        st.rerun()
