@@ -1,5 +1,7 @@
 """復元タブ。"""
 
+from datetime import datetime
+
 import streamlit as st
 
 from kakuremino import workflow
@@ -11,12 +13,10 @@ from kakuremino.store.crypto import WrongPasswordError
 from kakuremino.store.session import SessionError, SessionInfo
 from kakuremino.ui import components, state
 
-CURRENT = "current"
-
 
 def session_label(info: SessionInfo) -> str:
-    when = info.created_at.astimezone().strftime("%Y/%m/%d %H:%M")
-    return f"{info.memo or '（メモなし）'} · {when} · {info.count}件"
+    when = info.created_at.astimezone().strftime("%Y/%m/%d %H:%M:%S")
+    return f"{info.memo or '（メモなし）'} · {when} · {info.count}件 · {info.session_id[:4]}"
 
 
 def _load_upload() -> None:
@@ -63,28 +63,31 @@ def render(config: Config) -> None:
 
 def _choose_session(config: Config) -> None:
     st.markdown("**どの対応表で戻す？**")
-    rs, ms = state.restore(), state.mask()
+    rs, memory = state.restore(), state.sessions()
     infos = {i.session_id: i for i in state.store(config).list()}
-    options = list(infos)
-    if ms.session:
-        options.insert(0, CURRENT)
+    unsaved = [key for key in reversed(memory) if key not in infos]
+    options = [*unsaved, *infos]
     if not options:
         st.caption("対応表がまだありません。「マスク」で作ってください。")
         rs.session, rs.report, rs.opened = None, None, ""
         return
 
     def label(key: str) -> str:
-        return "いまマスクした資料" if key == CURRENT else session_label(infos[key])
+        if key in infos:
+            return session_label(infos[key])
+        session = memory[key]
+        when = datetime.fromisoformat(session.created_at).strftime("%H:%M:%S")
+        return f"未保存 · {when} · {len(session.mappings)}件 · {key[:4]}"
 
+    if st.session_state.get("chosen_session") not in options:
+        st.session_state.pop("chosen_session", None)
     chosen = st.radio(
         "対応表", options, format_func=label, label_visibility="collapsed", key="chosen_session"
     )
-    # 「いまの資料」は、マスクしなおすたびに別のものになる
-    identity = ms.session.session_id if chosen == CURRENT and ms.session else f"saved:{chosen}"
-    if identity != rs.opened:
-        rs.session, rs.report, rs.opened = None, None, identity
-    if chosen == CURRENT:
-        rs.session = ms.session
+    if chosen != rs.opened:
+        rs.session, rs.report, rs.opened = None, None, chosen
+    if chosen in memory:
+        rs.session = memory[chosen]
     elif rs.session is None:
         with st.form("open_form", clear_on_submit=True, border=False):
             password = st.text_input("合言葉", type="password")

@@ -9,7 +9,7 @@ from kakuremino.config import MaskConfig
 from kakuremino.detect.merge import merge
 from kakuremino.mask.numbers import magnitude, pick_factor, scale
 from kakuremino.mask.tokenizer import Tokenizer
-from kakuremino.models import EntityType, MappingEntry, Span
+from kakuremino.models import EntityType, MappingEntry, Source, Span
 from kakuremino.normalize import nfkc
 
 NUMERIC = {EntityType.AMOUNT, EntityType.NUMBER}
@@ -35,6 +35,17 @@ def instruction(config: MaskConfig) -> str:
     return text if sample.startswith("[") else text.replace("角括弧のトークン", "トークン")
 
 
+def maskable(spans: list[Span], config: MaskConfig) -> list[Span]:
+    """数字を「そのまま」にする設定なら、検出した数字を対象から外す。
+
+    数字と重なった語まで外さないよう、重なりを解消する前（review や merge の前）に使う。
+    手動で追加されたものは、数字でも必ず残す。
+    """
+    if config.numbers_mode != "keep":
+        return spans
+    return [s for s in spans if s.type not in NUMERIC or s.source is Source.MANUAL]
+
+
 def mask_text(text: str, spans: list[Span], config: MaskConfig) -> MaskResult:
     if config.numbers_mode == "scale":
         # 掛けた後の値が、本文にある別の値とたまたま同じになると復元で取り違える
@@ -57,9 +68,7 @@ def _mask(
     config: MaskConfig,
     convert: Callable[[str], str | None] | None,
 ) -> tuple[list[str], MaskResult]:
-    active = merge([s for s in spans if s.enabled], text)
-    if config.numbers_mode == "keep":
-        active = [s for s in active if s.type not in NUMERIC]
+    active = merge(maskable([s for s in spans if s.enabled], config), text)
 
     tokenizer = Tokenizer(config.token_format, text)
     entries: dict[str, MappingEntry] = {}

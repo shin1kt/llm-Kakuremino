@@ -4,12 +4,12 @@ from dataclasses import dataclass
 
 from kakuremino.detect.merge import merge
 from kakuremino.models import EntityType, Source, Span
-from kakuremino.normalize import nfkc
+from kakuremino.normalize import word_key
 
 
 @dataclass
 class Candidate:
-    key: str  # 同じ語かどうかの判定に使う（NFKC正規化した表記）
+    key: str  # 同じ語かどうかの判定に使う（normalize.word_key）
     text: str
     type: EntityType
     source: Source
@@ -34,13 +34,13 @@ def review(text: str, spans: list[Span], disabled: set[str]) -> Review:
 
     長い語を OFF にしたときは、その中に隠れていた短い語が現れる。
     """
-    on = merge([s for s in spans if nfkc(s.text) not in disabled], text)
+    on = merge([s for s in spans if word_key(s.text) not in disabled], text)
     # 重なりをまとめてできた語が OFF になっていることもある
-    on = [s for s in on if nfkc(s.text) not in disabled]
+    on = [s for s in on if word_key(s.text) not in disabled]
     off = [
         s.model_copy(update={"enabled": False})
         for s in merge(spans, text) + spans
-        if nfkc(s.text) in disabled
+        if word_key(s.text) in disabled
     ]
 
     shown = list(on)
@@ -52,7 +52,7 @@ def review(text: str, spans: list[Span], disabled: set[str]) -> Review:
     found: dict[str, Candidate] = {}
     positions: set[tuple[str, int]] = set()
     for s in sorted([*on, *off], key=lambda s: s.start):
-        key = nfkc(s.text)
+        key = word_key(s.text)
         if (key, s.start) in positions:
             continue
         positions.add((key, s.start))

@@ -16,9 +16,9 @@ from kakuremino.detect import detect_all
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.doctor import Status, run_checks
 from kakuremino.files import DecodeError, decode_text, write_private
-from kakuremino.mask.masker import instruction, mask_text
+from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS
-from kakuremino.normalize import nfkc
+from kakuremino.normalize import word_key
 from kakuremino.restore.restorer import restore_text
 from kakuremino.review import Review, review
 from kakuremino.store.crypto import WrongPasswordError
@@ -135,7 +135,7 @@ def _dump(result: Review) -> bytes:
 def _read_disabled(path: Path) -> set[str]:
     try:
         rows = json.loads(path.read_text(encoding="utf-8"))
-        return {nfkc(r["text"]) for r in rows if r["enabled"] is False}
+        return {word_key(r["text"]) for r in rows if r["enabled"] is False}
     except (OSError, ValueError, KeyError, TypeError):
         _fail(f"検出結果のファイルを読めません: {path}", 2)
 
@@ -188,7 +188,8 @@ def mask(
     if detection.warnings and yes:
         _fail("検出が不完全なため中止しました。--yes を外すか、--no-llm を付けてください")
 
-    result = review(text, detection.spans, set())
+    spans = maskable(detection.spans, cfg.mask)
+    result = review(text, spans, set())
     for c in result.candidates:
         typer.echo(
             f"  {TYPE_LABELS[c.type]}\t{c.text!r}\t{SOURCE_LABELS[c.source]}\t{c.count}か所",
@@ -198,20 +199,23 @@ def mask(
         _write(dump_detections, _dump(result))
     if not yes:
         review_file = dump_detections or out.with_name(out.name + ".detections.json")
-        _write(review_file, _dump(result))
-        typer.echo(
-            f"\n検出結果を {review_file} に書き出しました（原文の語句を含みます）。\n"
-            '見落としがないか確かめてください。マスクしない語は "enabled" を false にして'
-            "保存してから進んでください。",
-            err=True,
-        )
-        proceed = typer.confirm("ミノをかぶせますか？", err=True)
-        disabled = _read_disabled(review_file) if proceed else set()
-        if dump_detections is None:
-            review_file.unlink(missing_ok=True)
+        try:
+            _write(review_file, _dump(result))
+            typer.echo(
+                f"\n検出結果を {review_file} に書き出しました（原文の語句を含みます）。\n"
+                '見落としがないか確かめてください。マスクしない語は "enabled" を false にして'
+                "保存してから進んでください。",
+                err=True,
+            )
+            proceed = typer.confirm("ミノをかぶせますか？", err=True)
+            disabled = _read_disabled(review_file) if proceed else set()
+        finally:
+            # 原文の語句が入っているので、中断されたときも残さない
+            if dump_detections is None:
+                review_file.unlink(missing_ok=True)
         if not proceed:
             _fail("中止しました")
-        result = review(text, detection.spans, disabled)
+        result = review(text, spans, disabled)
 
     masked = mask_text(text, result.spans, cfg.mask)
     if leaks := find_leaks(masked.text, masked.mappings):

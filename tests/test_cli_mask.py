@@ -148,3 +148,16 @@ def test_missing_password(work: Path) -> None:
         "--yes",
     )
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, EOFError])
+def test_interrupted_review_leaves_no_file(
+    work: Path, monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    def confirm(*_: object, **__: object) -> bool:
+        assert (work / "out.md.detections.json").exists()
+        raise error
+
+    monkeypatch.setattr("typer.confirm", confirm)
+    assert mask(work).exit_code != 0
+    assert not (work / "out.md.detections.json").exists()

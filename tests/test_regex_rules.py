@@ -255,3 +255,16 @@ def test_check_digits() -> None:
 
 def test_only_selected_types() -> None:
     assert detect_regex(normalize("a@example.com 100円"), {T.PHONE}) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "number"),
+    [
+        ("カード 4111 1111 1111 1111 12/28", "4111 1111 1111 1111"),
+        ("2024 4111 1111 1111 1111", "4111 1111 1111 1111"),
+        ("3782 822463 10005 12/28", "3782 822463 10005"),
+        ("2024 1234 5678 9018", "1234 5678 9018"),
+    ],
+)
+def test_number_next_to_other_digits(text: str, number: str) -> None:
+    assert any(number in s for s in found(text, T.ID))

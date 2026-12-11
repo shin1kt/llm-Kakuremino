@@ -7,9 +7,9 @@ from kakuremino.config import Config
 from kakuremino.detect import detect_all, find_everywhere
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.files import DecodeError, decode_text
-from kakuremino.mask.masker import instruction, mask_text
+from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS, EntityType, Source
-from kakuremino.normalize import nfkc, word_pattern
+from kakuremino.normalize import word_key, word_pattern
 from kakuremino.review import Review, review
 from kakuremino.store.session import SessionError
 from kakuremino.ui import components, settings_tab, state
@@ -94,11 +94,16 @@ def _detect(text: str, file_name: str, config: Config) -> None:
         st.error("辞書を読めません。「辞書・設定」で確認してください。")
         return
     detection = detect_all(text, config, dictionary, excludes, progress=progress)
+    # 同じ文章なら、手動での追加と ON/OFF を引きつぐ
+    old = state.mask()
+    same = old.text == text
+    manual = [s for s in old.spans if same and s.source is Source.MANUAL]
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,
         file_name=file_name,
-        spans=detection.spans,
+        spans=detection.spans + manual,
+        disabled=old.disabled if same else set(),
         warnings=detection.warnings,
     )
     st.rerun()
@@ -114,13 +119,13 @@ def _add(word: str) -> None:
     if word_pattern(word) is None:
         st.session_state.add_error = "文字を1つ以上入れてください。"
         return
-    found = find_everywhere(ms.text, {nfkc(word): (st.session_state.add_type, Source.MANUAL)})
+    found = find_everywhere(ms.text, {word: (st.session_state.add_type, Source.MANUAL)})
     if not found:
         st.session_state.add_error = "その言葉は本文に見つかりません。"
         return
     # 手動で指定された種別を優先するため、同じ語の古い検出は置きかえる
-    keys = {nfkc(s.text) for s in found}
-    ms.spans = [s for s in ms.spans if nfkc(s.text) not in keys] + found
+    keys = {word_key(s.text) for s in found}
+    ms.spans = [s for s in ms.spans if word_key(s.text) not in keys] + found
     ms.disabled -= keys
 
 
@@ -139,7 +144,7 @@ def _render_review(config: Config) -> None:
     components.steps(3)
     for warning in ms.warnings:
         st.error(warning, icon="⚠️")
-    reviewed = review(ms.text, ms.spans, ms.disabled)
+    reviewed = review(ms.text, maskable(ms.spans, config.mask), ms.disabled)
 
     side, main, found = st.columns([2, 5, 3], gap="medium")
     with side:
@@ -165,6 +170,7 @@ def _render_review(config: Config) -> None:
             ms.result = result
             ms.session = workflow.make_session(result, config, names)
             ms.saved = False
+            state.sessions()[ms.session.session_id] = ms.session
             ms.stage = "result"
             st.rerun()
     with found, components.card("mask5"):
@@ -263,7 +269,12 @@ def _render_result(config: Config) -> None:
             )
     left, right = st.columns(2)
     left.button("← レビューにもどる", on_click=_back_to_review)
-    right.button("つぎの資料へ", on_click=_start_over)
+    if ms.saved:
+        right.button("つぎの資料へ", on_click=_start_over)
+    else:
+        with right.popover("つぎの資料へ"):
+            st.warning("対応表がまだ保存されていません。画面を閉じると、元に戻せなくなります。")
+            st.button("保存せずにつぎへ", on_click=_start_over)
 
 
 def _save_form(config: Config) -> None:

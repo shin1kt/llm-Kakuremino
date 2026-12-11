@@ -215,3 +215,13 @@ def test_review_off_union() -> None:
     off = review(t, spans, {"01234567"})
     assert [(s.text, s.enabled) for s in off.spans] == [("01234567", False)]
     assert [(c.text, c.count, c.enabled) for c in off.candidates] == [("01234567", 1, False)]
+
+
+def test_exclude_and_off_ignore_whitespace() -> None:
+    text = "みどり商事とみどり 商事"
+    chat = FakeChat(reply(("みどり商事", "ORG")))
+    assert detect_all(text, Config(), excludes=["みどり商事"], chat=chat).spans == []
+
+    spans = detect_all(text, Config(), chat=chat).spans
+    assert review(text, spans, set()).enabled_count == 1
+    assert review(text, spans, {"みどり商事"}).enabled_count == 0

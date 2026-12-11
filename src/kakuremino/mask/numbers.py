@@ -5,12 +5,13 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 
-from kakuremino.detect.regex_rules import JNUM
+from kakuremino.detect.regex_rules import CURRENCY, JNUM
 from kakuremino.normalize import nfkc
 
 _BIG = {"万": 10**4, "億": 10**8, "兆": 10**12}
 _SMALL = {"十": 10, "百": 100, "千": 1000}
-_NUMBER = re.compile(rf"(?P<pre>[^0-9]*)(?P<num>{JNUM})(?P<suf>[^0-9]*)", re.ASCII)
+# 前後は通貨だけを許す。ほかの語が混ざったものを変換すると、その語が残ってしまう
+_NUMBER = re.compile(rf"(?P<pre>[¥$€£]?\s*)(?P<num>{JNUM})(?P<suf>\s*{CURRENCY}?)", re.ASCII)
 
 
 @dataclass(frozen=True)

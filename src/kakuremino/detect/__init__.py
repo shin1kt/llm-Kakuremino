@@ -9,7 +9,7 @@ from kakuremino.detect.dictionary import Dictionary, detect_dictionary
 from kakuremino.detect.llm import Chat, Progress, detect_llm
 from kakuremino.detect.regex_rules import detect_regex
 from kakuremino.models import EntityType, Source, Span
-from kakuremino.normalize import find_word, nfkc, normalize
+from kakuremino.normalize import find_word, nfkc, normalize, word_key
 
 
 @dataclass
@@ -67,8 +67,8 @@ def detect_all(
         words.setdefault(nfkc(s.text), (s.type, s.source))
     spans += [s for s in find_everywhere(text, words) if (s.start, s.end, s.source) not in seen]
 
-    excluded = {nfkc(w).strip() for w in excludes or []}
-    spans = [s for s in spans if nfkc(s.text) not in excluded]
+    excluded = {word_key(w) for w in excludes or []}
+    spans = [s for s in spans if word_key(s.text) not in excluded]
 
     log.event("detect", chars=len(text), spans=len(spans), sec=round(time.monotonic() - started, 2))
     return Detection(spans, warnings)

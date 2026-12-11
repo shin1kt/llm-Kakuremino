@@ -4,12 +4,13 @@ import pytest
 
 from kakuremino.config import MaskConfig
 from kakuremino.mask import masker
-from kakuremino.mask.masker import instruction, mask_text
+from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.mask.numbers import magnitude, parse_number, scale
 from kakuremino.models import EntityType as T
 from kakuremino.models import MappingEntry, Source, Span
 from kakuremino.normalize import find_word, normalize
 from kakuremino.restore.restorer import restore_text
+from kakuremino.review import review
 from kakuremino.verify.leak_check import find_leaks
 from tests.data_gen import make_document
 
@@ -261,3 +262,30 @@ def test_leak_check_normalizes() -> None:
 def test_leak_check_ignores_tokens() -> None:
     assert find_leaks("[PERSON_005]", [entry("[PERSON_005]", "005", T.NUMBER)]) == []
     assert find_leaks("山[PERSON_001]田", [entry("[PERSON_001]", "山田")]) == []
+
+
+# --- レビュー指摘の再発防止
+
+
+@pytest.mark.parametrize("mode", ["keep", "scale", "magnitude"])
+def test_word_overlapping_amount_is_never_left(mode: str) -> None:
+    text = "案件はさくら2025万円です"
+    cfg = MaskConfig.model_validate({"numbers_mode": mode})
+    amount = spans_of(text, ("2025万円", T.AMOUNT))[0].model_copy(update={"source": Source.REGEX})
+    spans = [*spans_of(text, ("さくら2025", T.PROJECT)), amount]
+    # 画面と同じく、レビューを通してからマスクする
+    reviewed = review(text, maskable(spans, cfg), set())
+    assert "さくら" not in mask_text(text, reviewed.spans, cfg).text
+
+
+def test_manual_amount_is_masked_even_in_keep_mode() -> None:
+    cfg = MaskConfig(numbers_mode="keep")
+    span = Span(start=0, end=4, text="100円", type=T.AMOUNT, source=Source.MANUAL)
+    assert mask_text("100円", [span], cfg).text == "[AMOUNT_001]"
+
+
+@pytest.mark.parametrize("reply", ["1億5,000万円", "1億5000万円", "15,000万円"])
+def test_scaled_value_inside_larger_number_is_not_restored(reply: str) -> None:
+    report = restore_text(reply, [entry("5,000万円", "2,500万円", T.AMOUNT)], Decimal(2))
+    assert report.text == reply
+    assert len(report.estimates) == 1

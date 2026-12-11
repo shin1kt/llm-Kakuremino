@@ -11,13 +11,16 @@ from kakuremino.normalize import nfkc, normalize
 from kakuremino.restore.report import Kind, RestoreReport, Segment
 from kakuremino.tokens import FUZZY_TOKEN, find_tokens, token_id
 
+# 「1億5,000万円」の中の「5,000万円」のような、大きな数の一部を見分けるため
+UNITS = "十百千万億兆"
+
 
 def _exact(token: str) -> str:
     """トークンそのものに一致する正規表現。数値の一部には一致させない。"""
     # AIは桁区切りのカンマをよく省くので、無くても一致させる
     body = re.escape(token).replace(",", ",?")
-    left = r"(?<![0-9])(?<![0-9][,.])" if token[0].isdigit() else ""
-    right = r"(?![0-9])(?![,.][0-9])" if token[-1].isdigit() else ""
+    left = rf"(?<![0-9{UNITS}])(?<![0-9][,.])" if token[0].isdigit() else ""
+    right = rf"(?![0-9{UNITS}])(?![,.][0-9])" if token[-1].isdigit() else ""
     return left + body + right
 
 

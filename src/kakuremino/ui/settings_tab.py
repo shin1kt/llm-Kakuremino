@@ -131,7 +131,7 @@ def _dictionary(config: Config) -> None:
             for r in rows
             if r.get("言葉") and str(r["言葉"]).strip()
         }
-        _saved(lambda: save_dictionary(path, list(entries.items())))
+        _saved("dict_version", lambda: save_dictionary(path, list(entries.items())))
     upload = st.file_uploader("CSVを読みこむ（語句,種別）", type=["csv"], key=f"dict_csv_{version}")
     if upload and st.button("CSVの言葉を辞書に足す"):
         try:
@@ -139,7 +139,7 @@ def _dictionary(config: Config) -> None:
         except DecodeError as e:
             st.error(str(e))
             return
-        _saved(lambda: save_dictionary(path, list(merged.items())))
+        _saved("dict_version", lambda: save_dictionary(path, list(merged.items())))
 
 
 def _excludes(config: Config) -> None:
@@ -151,7 +151,7 @@ def _excludes(config: Config) -> None:
     except (OSError, DecodeError):
         st.error(f"除外リストを読めません: {path}")
         return
-    version = st.session_state.setdefault("dict_version", 0)
+    version = st.session_state.setdefault("exclude_version", 0)
     text = st.text_area(
         "かくさない言葉",
         "\n".join(words),
@@ -160,17 +160,17 @@ def _excludes(config: Config) -> None:
     )
     if st.button("かくさない言葉を保存"):
         lines = [line.strip() for line in text.splitlines() if line.strip()]
-        _saved(lambda: save_excludes(path, list(dict.fromkeys(lines))))
+        _saved("exclude_version", lambda: save_excludes(path, list(dict.fromkeys(lines))))
 
 
-def _saved(action: Callable[[], None]) -> None:
+def _saved(version_key: str, action: Callable[[], None]) -> None:
     try:
         action()
     except OSError:
         st.error("保存できませんでした。")
         return
-    # 入力欄を作りなおして、保存した内容を読みこませる
-    st.session_state.dict_version += 1
+    # 保存した側の入力欄だけを作りなおして、保存した内容を読みこませる
+    st.session_state[version_key] += 1
     st.toast("保存しました")
     st.rerun()
 
@@ -219,6 +219,7 @@ def render_sessions(config: Config) -> None:
             if st.button("削除する", type="primary", key=f"delete_{info.session_id}"):
                 try:
                     store.delete(info.session_id)
+                    state.sessions().pop(info.session_id, None)
                 except (OSError, SessionError):
                     st.error("削除できませんでした。")
                 else:

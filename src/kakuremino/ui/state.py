@@ -47,6 +47,13 @@ def restore() -> RestoreState:
     return value
 
 
+def sessions() -> dict[str, Session]:
+    """この画面でマスクした対応表。保存し忘れても、画面を閉じるまでは復元に使える。"""
+    value = st.session_state.sessions
+    assert isinstance(value, dict)
+    return value
+
+
 def store(config: Config) -> SessionStore:
     return SessionStore(config.store.session_dir)
 
@@ -55,6 +62,7 @@ def init(config: Config) -> None:
     defaults: dict[str, Any] = {
         "mask_state": MaskState(),
         "restore_state": RestoreState(),
+        "sessions": {},
         "set_host": config.ollama.host,
         "set_model": config.ollama.model,
         "set_prompt": config.detect.prompt_file,

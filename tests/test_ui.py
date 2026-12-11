@@ -1,3 +1,4 @@
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -5,7 +6,9 @@ from streamlit.testing.v1 import AppTest
 
 from kakuremino import config as config_module
 from kakuremino.config import Config, DetectConfig, OllamaConfig, StoreConfig
+from kakuremino.store.session import SessionInfo
 from kakuremino.ui import launch
+from kakuremino.ui.restore_tab import session_label
 
 APP = Path(launch.__file__).with_name("app.py")
 TEXT = "山田商店 sato@example.com 合計1,000円"
@@ -90,3 +93,35 @@ def test_launch_options_keep_app_local() -> None:
     cmd = launch.command(None, 8501)
     assert "--server.address=127.0.0.1" in cmd
     assert "--browser.gatherUsageStats=false" in cmd
+
+
+def test_detecting_again_keeps_manual_choices(at: AppTest) -> None:
+    detect(at)
+    next(t for t in at.toggle if t.label.startswith("山田商店")).set_value(False).run()
+    at.text_input(key="add_word").set_value("合計").run()
+    click(at, "追加する")
+    click(at, "もう一度さがす")
+    click(at, "ミノをかぶせる（3種類）")
+    assert any("山田商店 [EMAIL_001] [PERSON_001]" in c.value for c in at.code)
+
+
+def test_unsaved_session_can_still_be_restored(at: AppTest) -> None:
+    detect(at)
+    click(at, "ミノをかぶせる")
+    click(at, "保存せずにつぎへ")
+    at.text_area(key="reply_text").set_value("[ORG_001]").run()
+    click(at, "ミノを脱がせる")
+    assert any(c.value == "山田商店" for c in at.code)
+
+
+def test_saving_excludes_keeps_dictionary_editor(at: AppTest) -> None:
+    at.text_area(key="exclude_0").set_value("東京").run()
+    click(at, "かくさない言葉を保存")
+    assert at.session_state.dict_version == 0
+    assert at.text_area(key="exclude_1").value == "東京"
+
+
+def test_session_labels_are_distinct() -> None:
+    now = datetime.now().astimezone()
+    infos = [SessionInfo(session_id=i * 8, created_at=now, count=1) for i in "ab"]
+    assert len({session_label(i) for i in infos}) == 2

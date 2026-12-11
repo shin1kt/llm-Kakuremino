@@ -9,7 +9,7 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from kakuremino.models import EntityType, Span
-from kakuremino.normalize import nfkc
+from kakuremino.normalize import word_key
 from kakuremino.restore.report import Kind, Segment
 
 # 種別ごとの（背景色, 文字色）
@@ -160,12 +160,12 @@ def review_text(
 ) -> None:
     """検出した語に色を付けた本文。クリックで ON/OFF、文字の選択で追加できる。"""
     segments: list[dict[str, Any]] = []
-    # 原文の語をキーとして往復させると NFKC の違いで崩れるので、番号で受け渡す
+    # 原文の語をキーとして往復させると 正規化の違いで崩れるので、番号で受け渡す
     keys: list[str] = []
     pos = 0
     for s in spans:
         segments.append({"text": text[pos : s.start]})
-        keys.append(nfkc(s.text))
+        keys.append(word_key(s.text))
         segment: dict[str, Any] = {"text": s.text, "key": str(len(keys))}
         if s.enabled:
             segment["bg"], segment["fg"] = COLORS[s.type]

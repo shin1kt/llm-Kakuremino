@@ -13,7 +13,7 @@ _NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 JNUM = rf"{_NUM}(?:[十百千万億兆]+(?:{_NUM})?)*"
 _LEFT = r"(?<!\d)(?<!\d[,.])"
 _KANJI_NUM = "[一二三四五六七八九〇零壱弐参十百千万億兆]"
-_CURRENCY = "(?:円|米?ドル|ユーロ|ポンド|人民元|ウォン|USD|JPY|EUR)"
+CURRENCY = "(?:円|米?ドル|ユーロ|ポンド|人民元|ウォン|USD|JPY|EUR)"
 _PREF = r"(?:東京都|北海道|京都府|大阪府|[一-龥]{2,3}県)"
 _MONTH_DAY = r"\d{1,2}月(?:\d{1,2}日)?"
 
@@ -84,7 +84,18 @@ RULES: list[Rule] = [
     _rule(_T.POSTAL, rf"郵便番号[^\d\n]{{0,5}}(?P<v>\d{{3}}{_HY}?\d{{4}})(?!\d)"),
     _rule(_T.POSTAL, rf"(?<![\d\-])(?P<v>\d{{3}}{_HY}\d{{4}})(?=\s*{_PREF})"),
     # 番号
-    _rule(_T.ID, r"(?<![\d\-])\d{4}[ \-]?\d{4}[ \-]?\d{4}(?![\d\-])", is_my_number),
+    # 隣に別の数字（有効期限など）があっても見逃さないよう、先読みで全部の位置を試す
+    _rule(
+        _T.ID,
+        r"(?<![\d\-])(?=(?P<v>\d{4}[ \-]?\d{4}[ \-]?\d{4})(?![\d\-]))",
+        is_my_number,
+    ),
+    _rule(
+        _T.ID,
+        r"(?<![\d\-])(?=(?P<v>\d{4}[ \-]?"
+        r"(?:\d{4}[ \-]?\d{4}[ \-]?\d{4}|\d{6}[ \-]?\d{4,5}))(?!\d))",
+        is_card_number,
+    ),
     _rule(_T.ID, r"(?<![\d\-])\d(?:[ \-]?\d){12,18}(?![\d\-])", is_card_number),
     _rule(_T.ID, r"(?:口座|普通|当座)[^\d\n]{0,10}(?P<v>\d{7})(?!\d)"),
     _rule(
@@ -93,8 +104,8 @@ RULES: list[Rule] = [
         r"(?:番号|No\.?|ID)[ ::は]{0,3}(?P<v>[A-Za-z0-9][A-Za-z0-9\-]{3,})",
     ),
     # 金額
-    _rule(_T.AMOUNT, rf"[¥$€£] ?{JNUM}(?: ?{_CURRENCY})?"),
-    _rule(_T.AMOUNT, rf"{_LEFT}{JNUM} ?{_CURRENCY}"),
+    _rule(_T.AMOUNT, rf"[¥$€£] ?{JNUM}(?: ?{CURRENCY})?"),
+    _rule(_T.AMOUNT, rf"{_LEFT}{JNUM} ?{CURRENCY}"),
     _rule(_T.AMOUNT, rf"(?={_KANJI_NUM}{{0,20}}[一二三四五六七八九壱弐参]){_KANJI_NUM}{{2,20}}円"),
     # 日付
     _rule(_T.DATE, rf"(?<!\d)\d{{4}}年(?:{_MONTH_DAY})?"),

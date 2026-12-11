@@ -10,6 +10,11 @@ def nfkc(text: str) -> str:
     return unicodedata.normalize("NFKC", text)
 
 
+def word_key(text: str) -> str:
+    """同じ語とみなすかの判定に使うキー。語をさがすときと同じく、空白の違いは無視する。"""
+    return "".join(nfkc(text).split())
+
+
 @dataclass(frozen=True)
 class NormalizedText:
     original: str
@@ -66,7 +71,7 @@ def word_pattern(word: str) -> re.Pattern[str] | None:
     途中の空白や改行の有無は無視する。英単語や数値の一部には一致させない
     （"Ann" が "Annual" に、"250" が "1,250" に当たらないように）。
     """
-    chars = "".join(nfkc(word).split())
+    chars = word_key(word)
     if not any(c.isalnum() for c in chars):
         return None
     sep = "" if chars.isdigit() and not re.search(r"\s", word.strip()) else r"\s*"
