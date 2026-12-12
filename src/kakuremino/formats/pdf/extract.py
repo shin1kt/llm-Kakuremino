@@ -1,0 +1,243 @@
+"""PDF からのテキスト抽出（実装計画 §8.2）。
+
+読み順の推定（段組み・縦書き）、表の Markdown 化、ヘッダー・フッターの整理、
+スキャンページの判定を行い、ページ区切りを入れた Markdown にする。
+"""
+
+import re
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+from kakuremino import log
+from kakuremino.config import PdfConfig
+from kakuremino.formats.base import ExtractedDoc, FormatError
+from kakuremino.formats.pdf.backend import (
+    BBox,
+    Block,
+    Page,
+    PdfBackend,
+    PdfContent,
+    PdfReadError,
+    Table,
+)
+from kakuremino.normalize import nfkc
+
+# ページの上下このくらいの範囲を、ヘッダー・フッターの候補にする
+MARGIN_RATIO = 0.12
+# スキャンページとみなす、画像がページを覆う割合
+SCAN_IMAGE_RATIO = 0.5
+COMMON_HEADING = "<!-- ヘッダー・フッター（複数のページに共通） -->"
+
+_PAGE_NUMBER = re.compile(
+    r"(?:[-‐–—]\s*)?(?:p\.?|page|ページ)?\s*\d+\s*(?:/\s*\d+|ページ|頁)?\s*(?:[-‐–—])?",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _Item:
+    bbox: BBox
+    text: str
+    # 段落の中に複数の行があるか（2段組みの判定に使う）
+    multiline: bool = False
+
+    @property
+    def center_x(self) -> float:
+        return (self.bbox[0] + self.bbox[2]) / 2
+
+
+def page_mark(number: int) -> str:
+    return f"<!-- page {number} -->"
+
+
+def _inside(bbox: BBox, area: BBox) -> bool:
+    cx, cy = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+    return area[0] - 1 <= cx <= area[2] + 1 and area[1] - 1 <= cy <= area[3] + 1
+
+
+def _cell(value: str | None) -> str:
+    return " ".join((value or "").split()).replace("|", r"\|")
+
+
+def table_markdown(table: Table) -> str:
+    rows = [[_cell(c) for c in row] for row in table.rows]
+    rows = [r for r in rows if any(r)]
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+    lines = [f"| {' | '.join(r)} |" for r in rows]
+    lines.insert(1, f"|{' --- |' * width}")
+    return "\n".join(lines)
+
+
+def _block_item(block: Block) -> _Item:
+    lines = block.lines
+    if all(line.vertical for line in lines):
+        # 縦書きは右の行から読む
+        lines = sorted(lines, key=lambda line: -line.bbox[2])
+    return _Item(block.bbox, "\n".join(line.text for line in lines), multiline=len(lines) > 1)
+
+
+def _page_items(page: Page) -> list[_Item]:
+    """表と、表の外にある本文の段落。表の中の文字は表のほうにだけ入れる。"""
+    tables = [(t.bbox, table_markdown(t)) for t in page.tables]
+    tables = [(bbox, md) for bbox, md in tables if md]
+    items = [_Item(bbox, md, multiline=True) for bbox, md in tables]
+    for block in page.blocks:
+        lines = [ln for ln in block.lines if not any(_inside(ln.bbox, b) for b, _ in tables)]
+        if lines:
+            items.append(_block_item(Block(lines)))
+    return items
+
+
+def _is_vertical_page(page: Page) -> bool:
+    count = Counter(
+        line.vertical for block in page.blocks for line in block.lines for _ in line.text.strip()
+    )
+    return count[True] > count[False]
+
+
+def _two_columns(left: list[_Item], right: list[_Item]) -> bool:
+    if not left or not right:
+        return False
+    if any(i.multiline for i in left) and any(i.multiline for i in right):
+        return True
+    # 1行ずつの段落ばかりのときは、左右が同じ高さに並ぶなら表や項目の一覧とみなす
+    paired = sum(any(r.bbox[1] < x.bbox[3] and x.bbox[1] < r.bbox[3] for x in left) for r in right)
+    return paired < len(right) / 2
+
+
+def reading_order(page: Page, items: list[_Item]) -> list[_Item]:
+    """読む順に並べる。
+
+    縦書きのページは右から。横書きは上から読み、ページの中央をまたぐ段落がない範囲は、
+    2段組みとみなして左の段を先に読む。
+    """
+    if _is_vertical_page(page):
+        return sorted(items, key=lambda i: (-i.bbox[2], i.bbox[1]))
+    mid = page.width / 2
+    tol = page.width * 0.02
+    ordered: list[_Item] = []
+    group: list[_Item] = []
+
+    def flush() -> None:
+        left = [i for i in group if i.center_x < mid]
+        right = [i for i in group if i.center_x >= mid]
+        if _two_columns(left, right):
+            ordered.extend(left + right)
+        else:
+            ordered.extend(sorted(group, key=lambda i: (i.bbox[1], i.bbox[0])))
+        group.clear()
+
+    for item in sorted(items, key=lambda i: (i.bbox[1], i.bbox[0])):
+        if item.bbox[0] < mid - tol and item.bbox[2] > mid + tol:
+            flush()
+            ordered.append(item)
+        else:
+            group.append(item)
+    flush()
+    return ordered
+
+
+def _in_margin(item: _Item, page: Page) -> bool:
+    return item.bbox[3] <= page.height * MARGIN_RATIO or item.bbox[1] >= page.height * (
+        1 - MARGIN_RATIO
+    )
+
+
+def _margin_key(item: _Item) -> tuple[int, int, str]:
+    # 位置は少しずれても同じとみなし、数字（日付やページ番号）の違いは無視する
+    shape = re.sub(r"\d+", "#", "".join(nfkc(item.text).split()))
+    return round(item.bbox[0] / 10), round(item.bbox[1] / 10), shape
+
+
+def is_page_number(text: str) -> bool:
+    return _PAGE_NUMBER.fullmatch(nfkc(text).strip()) is not None
+
+
+def _scanned(page: Page, items: list[_Item], threshold: int) -> bool:
+    chars = sum(len("".join(i.text.split())) for i in items)
+    return chars < threshold and page.image_ratio >= SCAN_IMAGE_RATIO
+
+
+def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
+    pages = [(page, _page_items(page)) for page in content.pages]
+
+    # 複数のページで同じ位置に出る文字列は、ヘッダー・フッターとして1回だけ出す
+    seen_on = Counter(
+        key
+        for page, items in pages
+        for key in {_margin_key(i) for i in items if _in_margin(i, page)}
+    )
+    common: list[str] = []
+    bodies: list[str] = []
+    scanned: list[int] = []
+    for number, (page, items) in enumerate(pages, start=1):
+        body: list[_Item] = []
+        for item in items:
+            if _in_margin(item, page):
+                if is_page_number(item.text):
+                    continue
+                if len(pages) > 1 and seen_on[_margin_key(item)] > 1:
+                    if item.text not in common:
+                        common.append(item.text)
+                    continue
+            body.append(item)
+        mark = page_mark(number)
+        if _scanned(page, items, config.scan_text_threshold):
+            scanned.append(number)
+            mark = f"<!-- page {number}: スキャンした画像のため、文字を読み取れません -->"
+        bodies.append("\n\n".join([mark, *(i.text for i in reading_order(page, body))]))
+
+    parts = [COMMON_HEADING, *common] if common else []
+    notices: list[str] = []
+    if scanned:
+        listed = "、".join(map(str, scanned))
+        notices.append(
+            f"{listed}ページはスキャンした画像のようです。OCRが必要です。"
+            "OCRはまだ使えないため、このページの文字はさがす対象にも、クラウドAIにわたす"
+            "テキストにも入りません。"
+        )
+    if content.attachments:
+        notices.append(
+            f"PDFに添付ファイルが{content.attachments}件あります。添付ファイルの中身は"
+            "確かめていません。"
+        )
+    log.event(
+        "pdf_extract",
+        pages=len(pages),
+        scanned=len(scanned),
+        tables=sum(len(p.tables) for p, _ in pages),
+        extras=len(content.extras),
+    )
+    return ExtractedDoc(
+        body="\n\n".join(parts + bodies) + "\n",
+        extras=[f"{e.label}: {e.value}" for e in content.extras],
+        notices=notices,
+    )
+
+
+def _default_backend() -> PdfBackend:
+    from kakuremino.formats.pdf.pymupdf_backend import PyMuPdfBackend
+
+    return PyMuPdfBackend()
+
+
+def extract_bytes(
+    data: bytes, config: PdfConfig, backend: PdfBackend | None = None
+) -> ExtractedDoc:
+    try:
+        content = (backend or _default_backend()).read(data)
+    except PdfReadError as e:
+        raise FormatError(str(e)) from e
+    return to_document(content, config)
+
+
+class PdfHandler:
+    def __init__(self, config: PdfConfig | None = None) -> None:
+        self.config = config or PdfConfig()
+
+    def extract_text(self, path: Path) -> ExtractedDoc:
+        return extract_bytes(path.read_bytes(), self.config)

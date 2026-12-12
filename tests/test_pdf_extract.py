@@ -1,0 +1,182 @@
+import pymupdf
+import pytest
+
+from kakuremino.config import Config, PdfConfig
+from kakuremino.detect import detect_all
+from kakuremino.formats import read_document
+from kakuremino.formats.base import EXTRAS_HEADING, ExtractedDoc, FormatError
+from kakuremino.formats.pdf import extract
+from kakuremino.formats.pdf.backend import Block, Line, Page, PdfContent, Table
+from kakuremino.mask.masker import mask_text
+from kakuremino.models import EntityType
+from kakuremino.review import review
+from kakuremino.verify.leak_check import find_leaks
+from tests.fixtures import make_fixtures as fx
+from tests.test_detect import FakeChat, reply
+
+
+def read(data: bytes) -> ExtractedDoc:
+    return read_document("x.pdf", data)
+
+
+def in_order(text: str, *parts: str) -> bool:
+    positions = [text.find(p) for p in parts]
+    return -1 not in positions and positions == sorted(positions)
+
+
+# --- 読み順（完了条件）
+
+
+def test_one_column_keeps_order() -> None:
+    doc = read(fx.one_column())
+    assert doc.body.startswith("<!-- page 1 -->")
+    assert in_order(doc.body, *fx.ONE_COLUMN)
+
+
+def test_two_columns_read_left_column_first() -> None:
+    body = read(fx.two_columns()).body
+    assert in_order(body, "タイトル", *fx.LEFT_COLUMN, *fx.RIGHT_COLUMN)
+
+
+def test_table_becomes_markdown_without_duplicates() -> None:
+    body = read(fx.with_table()).body
+    table = "| 氏名 | 金額 |\n| --- | --- |\n| 山田太郎 | 1,000円 |\n| 佐藤花子 | 2,000円 |"
+    assert in_order(body, "表の前の文章", table, "表の後の文章")
+    assert body.count("山田太郎") == 1
+
+
+def test_vertical_text_reads_right_to_left() -> None:
+    assert in_order(read(fx.vertical()).body, *fx.VERTICAL)
+
+
+def test_header_appears_once_and_page_numbers_are_removed() -> None:
+    body = read(fx.multi_page()).body
+    assert body.count(fx.HEADER) == 1
+    assert in_order(body, extract.COMMON_HEADING, fx.HEADER, "<!-- page 1 -->", "<!-- page 3 -->")
+    assert "- 2 -" not in body
+
+
+# --- 本文以外の情報（完了条件：メタデータの人名が検出される）
+
+
+def test_extras_are_extracted() -> None:
+    doc = read(fx.with_extras())
+    extras = "\n".join(doc.extras)
+    for name in ("鈴木一郎", "高橋次郎", "伊藤三郎", "渡辺四郎", "中村五郎"):
+        assert name in extras
+    assert "添付ファイルが1件" in doc.notices[0]
+    assert doc.extras_start is not None
+    assert doc.text[doc.extras_start :].startswith(EXTRAS_HEADING)
+
+
+def test_person_in_metadata_is_detected_and_masked() -> None:
+    doc = read(fx.with_extras())
+    chat = FakeChat(reply((fx.META_AUTHOR, "PERSON")))
+    spans = detect_all(doc.text, Config(), chat=chat).spans
+    assert any(s.text == fx.META_AUTHOR and s.type is EntityType.PERSON for s in spans)
+
+    masked = mask_text(doc.text, review(doc.text, spans, set()).spans, Config().mask)
+    assert fx.META_AUTHOR not in masked.text
+    assert not find_leaks(masked.text, masked.mappings)
+
+
+# --- スキャンページ（完了条件：「OCRが必要です」と出す）
+
+
+def test_scanned_page_needs_ocr() -> None:
+    doc = read(fx.scanned())
+    assert "1ページ目は文字のあるページです。" in doc.body
+    assert len(doc.notices) == 1
+    assert doc.notices[0].startswith("2ページはスキャンした画像のようです。OCRが必要です。")
+    assert "<!-- page 2: スキャンした画像" in doc.body
+
+
+def test_scan_threshold_is_configurable() -> None:
+    doc = read_document("x.pdf", fx.scanned(), PdfConfig(scan_text_threshold=0))
+    assert doc.notices == []
+
+
+# --- 読めない PDF
+
+
+def test_broken_pdf_is_reported() -> None:
+    with pytest.raises(FormatError, match="PDFとして読めません"):
+        read(b"%PDF-1.7 broken")
+
+
+def test_encrypted_pdf_is_reported() -> None:
+    doc = pymupdf.open()
+    doc.new_page()
+    data = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o")
+    with pytest.raises(FormatError, match="パスワード"):
+        read(data)
+
+
+def test_unknown_suffix_is_rejected() -> None:
+    with pytest.raises(FormatError):
+        read_document("x.exe", b"")
+
+
+# --- 読み順の判定（合成したレイアウト）
+
+
+def line(text: str, x0: float, y0: float, x1: float, y1: float) -> Line:
+    return Line(text, (x0, y0, x1, y1))
+
+
+def page_of(*blocks: Block, tables: list[Table] | None = None) -> Page:
+    return Page(width=600, height=800, blocks=list(blocks), tables=tables or [])
+
+
+def body_of(page: Page) -> str:
+    return extract.to_document(PdfContent([page]), PdfConfig()).body
+
+
+def test_label_value_rows_are_not_treated_as_columns() -> None:
+    rows = [("氏名", "山田"), ("住所", "東京"), ("電話", "03")]
+    blocks = [
+        Block([line(text, x, 200 + i * 20, x + 100, 212 + i * 20)])
+        for i, row in enumerate(rows)
+        for text, x in zip(row, (60, 360), strict=True)
+    ]
+    assert in_order(body_of(page_of(*blocks)), "氏名", "山田", "住所", "東京", "電話", "03")
+
+
+def test_full_width_block_separates_column_groups() -> None:
+    def para(text: str, x: float, y: float) -> Block:
+        return Block([line(text, x, y, x + 200, y + 12), line("続き", x, y + 14, x + 200, y + 26)])
+
+    page = page_of(
+        para("上左", 60, 200),
+        para("上右", 340, 200),
+        Block([line("全幅の見出し", 60, 300, 540, 312)]),
+        para("下左", 60, 400),
+        para("下右", 340, 400),
+    )
+    assert in_order(body_of(page), "上左", "上右", "全幅の見出し", "下左", "下右")
+
+
+def test_table_cells_are_escaped() -> None:
+    table = Table((0, 0, 100, 100), [["a|b", None], ["改\n行", "x"]])
+    assert extract.table_markdown(table) == "| a\\|b |  |\n| --- | --- |\n| 改 行 | x |"
+
+
+@pytest.mark.parametrize("text", ["3", "- 3 -", "3 / 10", "p.3", "Page 3", "3ページ", "３"])
+def test_page_numbers(text: str) -> None:
+    assert extract.is_page_number(text)
+
+
+@pytest.mark.parametrize("text", ["第3章", "2026年", "03-1234", "合計3"])
+def test_not_page_numbers(text: str) -> None:
+    assert not extract.is_page_number(text)
+
+
+def test_page_number_on_single_page_is_removed_but_other_footer_kept() -> None:
+    page = page_of(
+        Block([line("本文", 60, 300, 200, 312)]),
+        Block([line("1", 290, 780, 300, 792)]),
+        Block([line("株式会社テスト", 60, 780, 200, 792)]),
+    )
+    body = body_of(page)
+    assert "株式会社テスト" in body
+    assert "1" not in body.splitlines()

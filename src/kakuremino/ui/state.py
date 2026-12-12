@@ -21,6 +21,10 @@ class MaskState:
     spans: list[Span] = field(default_factory=list)
     disabled: set[str] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
+    # ファイルから読んだときの注意（OCR が必要なページなど）
+    notices: list[str] = field(default_factory=list)
+    # 本文以外の情報（PDF のメタデータなど）が始まる位置
+    extras_start: int | None = None
     result: MaskResult | None = None
     # 「ミノをかぶせる」のたびに作り、保存するまではここにだけある
     session: Session | None = None
