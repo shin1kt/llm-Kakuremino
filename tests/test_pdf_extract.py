@@ -46,11 +46,12 @@ def test_table_becomes_markdown_without_duplicates() -> None:
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
-@pytest.mark.parametrize("crop", [None, (30, 50, 500, 700)])
+@pytest.mark.parametrize("crop", [None, (40, 50, 500, 700)])
+@pytest.mark.parametrize("mediabox", [None, "[36 36 631 878]", "[-20 10 575 852]"])
 def test_table_on_rotated_or_cropped_page(
-    rotation: int, crop: tuple[float, float, float, float] | None
+    rotation: int, crop: tuple[float, float, float, float] | None, mediabox: str | None
 ) -> None:
-    body = read(fx.rotated_table(rotation, crop)).body
+    body = read(fx.rotated_table(rotation, crop, mediabox)).body
     assert "| 山田太郎 | 1,000円 |" in body
     assert body.count("山田太郎") == 1
     assert "表の前の文章" in body
@@ -212,3 +213,28 @@ def test_page_number_on_single_page_is_removed_but_other_footer_kept() -> None:
     body = body_of(page)
     assert "株式会社テスト" in body
     assert "1" not in body.splitlines()
+
+
+def test_text_inside_table_frame_but_not_in_cells_is_kept() -> None:
+    table = Table((50, 100, 400, 300), [["氏名", "金額"], ["山田太郎", "1,000円"]])
+    page = page_of(
+        Block([line("山田太郎", 60, 150, 120, 162)]),
+        Block([line("担当: 佐藤花子", 60, 280, 200, 292)]),
+        tables=[table],
+    )
+    body = body_of(page)
+    assert body.count("山田太郎") == 1
+    assert "担当: 佐藤花子" in body
+
+
+def test_two_columns_with_one_line_per_block() -> None:
+    rows = 6
+    blocks = [
+        Block([line(f"{side}{i}行目の文章です", x, 200 + i * 16, x + 240, 212 + i * 16)])
+        for side, x in (("左", 50), ("右", 320))
+        for i in range(rows)
+    ]
+    body = body_of(page_of(*blocks))
+    assert in_order(
+        body, *(f"左{i}行目" for i in range(rows)), *(f"右{i}行目" for i in range(rows))
+    )

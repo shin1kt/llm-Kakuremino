@@ -148,16 +148,24 @@ def _unrotate(
 def _from_plumber(
     bbox: BBox, plumber: pdfplumber.page.Page, page: pymupdf.Page, frame: _Frame
 ) -> BBox:
-    """pdfplumber の座標（frame の向きに回転・MediaBox 基準）を、読む向きの座標にする。"""
+    """pdfplumber の座標（frame の向きに回転・MediaBox 基準）を、読む向きの座標にする。
+
+    pdfplumber の座標には MediaBox の原点のずれが足されている。PyMuPDF の cropbox は、
+    x が PDF の座標、y が MediaBox の上端からの距離。
+    """
     width, height = float(plumber.width), float(plumber.height)
     if frame.rotation in (90, 270):
         width, height = height, width
+    ox, oy = float(plumber.mediabox[0]), float(plumber.mediabox[1])
     corners = [
-        _unrotate(x, y, frame.rotation, width, height) for x in bbox[0::2] for y in bbox[1::2]
+        _unrotate(x - ox, y - oy, frame.rotation, width, height)
+        for x in bbox[0::2]
+        for y in bbox[1::2]
     ]
-    crop = page.cropbox
-    xs = [x - crop.x0 for x, _ in corners]
-    ys = [y - crop.y0 for _, y in corners]
+    crop_x = page.cropbox.x0 - page.mediabox.x0
+    crop_y = page.cropbox.y0
+    xs = [x - crop_x for x, _ in corners]
+    ys = [y - crop_y for _, y in corners]
     return frame.bbox((min(xs), min(ys), max(xs), max(ys)))
 
 
@@ -171,10 +179,9 @@ def _tables(plumber: pdfplumber.page.Page, page: pymupdf.Page, frame: _Frame) ->
 
 
 def _turned(data: bytes, rotations: list[int]) -> bytes:
-    """表を正立した向きで読めるよう、各ページの回転を読む向きに変えたコピー。"""
+    """pdfplumber に渡すコピー。表を正立した向きで読めるよう、各ページの回転を読む向きにする。"""
+    # 壊れた PDF を pdfplumber が別の形に読まないよう、PyMuPDF が読んだとおりに書き出して渡す
     with pymupdf.open(stream=data, filetype="pdf") as doc:
-        if all(p.rotation % 360 == r for p, r in zip(doc.pages(), rotations, strict=True)):
-            return data
         for page, rotation in zip(doc.pages(), rotations, strict=True):
             page.set_rotation(rotation)
         return bytes(doc.tobytes())
@@ -233,8 +240,10 @@ class PyMuPdfBackend:
         try:
             turned = _turned(data, [f.rotation for f in frames])
             with pdfplumber.open(io.BytesIO(turned)) as plumber:
-                for i, pl_page in enumerate(plumber.pages[: len(pages)]):
-                    tables[i] = _tables(pl_page, pages[i], frames[i])
+                # ページの数がちがうときは、どのページの表か分からないので使わない
+                if len(plumber.pages) == len(pages):
+                    for i, pl_page in enumerate(plumber.pages):
+                        tables[i] = _tables(pl_page, pages[i], frames[i])
         except Exception:  # 表が取れなくても、本文は表の中の文字も含めて読める
             tables = [[] for _ in pages]
         return PdfContent(

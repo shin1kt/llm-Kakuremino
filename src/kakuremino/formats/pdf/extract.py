@@ -5,6 +5,7 @@
 """
 
 import re
+import statistics
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from kakuremino.formats.base import ExtractedDoc, FormatError
 from kakuremino.formats.pdf.backend import (
     BBox,
     Block,
+    Line,
     Page,
     PdfBackend,
     PdfContent,
@@ -25,6 +27,8 @@ from kakuremino.normalize import nfkc
 
 # ページの上下このくらいの範囲を、ヘッダー・フッターの候補にする
 MARGIN_RATIO = 0.12
+# 1行ずつの段落が、ページ幅のこの割合以上なら段の幅いっぱいの行とみなす（2段組みの判定）
+COLUMN_WIDTH_RATIO = 0.3
 # スキャンページとみなす、画像がページを覆う割合
 SCAN_IMAGE_RATIO = 0.5
 COMMON_HEADING = "<!-- ヘッダー・フッター（複数のページに共通） -->"
@@ -60,6 +64,14 @@ def _cell(value: str | None) -> str:
     return " ".join((value or "").split()).replace("|", r"\|")
 
 
+def _squeeze(text: str) -> str:
+    return "".join(nfkc(text).split())
+
+
+def _table_text(table: Table) -> str:
+    return "".join(c or "" for row in table.rows for c in row)
+
+
 def table_markdown(table: Table) -> str:
     rows = [[_cell(c) for c in row] for row in table.rows]
     rows = [r for r in rows if any(r)]
@@ -81,12 +93,20 @@ def _block_item(block: Block) -> _Item:
 
 
 def _page_items(page: Page) -> list[_Item]:
-    """表と、表の外にある本文の段落。表の中の文字は表のほうにだけ入れる。"""
-    tables = [(t.bbox, table_markdown(t)) for t in page.tables]
-    tables = [(bbox, md) for bbox, md in tables if md]
-    items = [_Item(bbox, md, multiline=True) for bbox, md in tables]
+    """表と、表の外にある本文の段落。表のセルに入った文字は、表のほうにだけ入れる。
+
+    表の枠の中でも、セルに入らなかった文字（枠の中の注記など）は本文に残す。
+    """
+    tables = [(t.bbox, table_markdown(t), _squeeze(_table_text(t))) for t in page.tables]
+    tables = [t for t in tables if t[1]]
+    items = [_Item(bbox, md, multiline=True) for bbox, md, _ in tables]
+
+    def in_table(line: Line) -> bool:
+        key = _squeeze(line.text)
+        return any(_inside(line.bbox, bbox) and key in text for bbox, _, text in tables)
+
     for block in page.blocks:
-        lines = [ln for ln in block.lines if not any(_inside(ln.bbox, b) for b, _ in tables)]
+        lines = [ln for ln in block.lines if not in_table(ln)]
         if lines:
             items.append(_block_item(Block(lines)))
     return items
@@ -99,12 +119,21 @@ def _is_vertical_page(page: Page) -> bool:
     return count[True] > count[False]
 
 
-def _two_columns(left: list[_Item], right: list[_Item]) -> bool:
+def _median_width(items: list[_Item]) -> float:
+    return statistics.median(i.bbox[2] - i.bbox[0] for i in items)
+
+
+def _two_columns(left: list[_Item], right: list[_Item], page_width: float) -> bool:
     if not left or not right:
         return False
     if any(i.multiline for i in left) and any(i.multiline for i in right):
         return True
-    # 1行ずつの段落ばかりのときは、左右が同じ高さに並ぶなら表や項目の一覧とみなす
+    # 1行ずつの段落でも、左右とも段の幅いっぱいの行が多ければ2段組み
+    # （行ごとに段落が分かれて取り出される PDF がある）
+    wide = page_width * COLUMN_WIDTH_RATIO
+    if _median_width(left) >= wide and _median_width(right) >= wide:
+        return True
+    # 短い行ばかりで、左右が同じ高さに並ぶなら、表や「項目名　値」の一覧とみなす
     paired = sum(any(r.bbox[1] < x.bbox[3] and x.bbox[1] < r.bbox[3] for x in left) for r in right)
     return paired < len(right) / 2
 
@@ -125,7 +154,7 @@ def reading_order(page: Page, items: list[_Item]) -> list[_Item]:
     def flush() -> None:
         left = [i for i in group if i.center_x < mid]
         right = [i for i in group if i.center_x >= mid]
-        if _two_columns(left, right):
+        if _two_columns(left, right, page.width):
             ordered.extend(left + right)
         else:
             ordered.extend(sorted(group, key=lambda i: (i.bbox[1], i.bbox[0])))

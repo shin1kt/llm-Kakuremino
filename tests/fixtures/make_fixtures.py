@@ -74,13 +74,23 @@ def with_table() -> bytes:
     return bytes(doc.tobytes())
 
 
-def rotated_table(rotation: int, crop: tuple[float, float, float, float] | None = None) -> bytes:
-    """回転（/Rotate）や CropBox のあるページに、表と本文を置く。"""
+def rotated_table(
+    rotation: int,
+    crop: tuple[float, float, float, float] | None = None,
+    mediabox: str | None = None,
+) -> bytes:
+    """回転（/Rotate）・CropBox・原点のずれた MediaBox のあるページに、表と本文を置く。
+
+    mediabox は PDF の配列の書きかた（例 "[36 36 631 878]"）。
+    """
     doc = pymupdf.open()
     page = doc.new_page(width=A4[0], height=A4[1])
     page.insert_text((72, 200), "表の前の文章", fontname=FONT, fontsize=11)
     _draw_table(page)
     page.insert_text((72, 400), "表の後の文章", fontname=FONT, fontsize=11)
+    if mediabox:
+        doc.xref_set_key(page.xref, "MediaBox", mediabox)
+        page = doc[0]
     if crop:
         page.set_cropbox(pymupdf.Rect(*crop))
     page.set_rotation(rotation)

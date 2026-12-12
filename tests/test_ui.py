@@ -146,3 +146,18 @@ def test_scanned_pdf_needs_ocr(at: AppTest) -> None:
 def test_broken_pdf_shows_error(at: AppTest) -> None:
     at.file_uploader[0].upload("b.pdf", b"%PDF broken", "application/pdf").run()
     assert any("PDFとして読めません" in e.value for e in at.error)
+
+
+def test_notices_and_extras_survive_editing(at: AppTest) -> None:
+    at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
+    at.text_area(key="input_text").set_value("書きかえた文章").run()
+    click(at, "かくす言葉をさがす")
+    assert any("OCRが必要です" in w.value for w in at.warning)
+
+    click(at, "資料をえらびなおす")
+    at.file_uploader[0].upload("a.pdf", make_fixtures.with_extras(), "application/pdf").run()
+    text = at.text_area(key="input_text").value or ""
+    at.text_area(key="input_text").set_value("追記\n" + text.replace("\r", "")).run()
+    click(at, "かくす言葉をさがす")
+    assert any("本文以外の情報" in m.value for m in at.markdown)
+    assert not any("OCRが必要です" in w.value for w in at.warning)

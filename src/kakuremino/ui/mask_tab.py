@@ -8,7 +8,7 @@ from kakuremino.detect import detect_all, find_everywhere
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.files import DecodeError
 from kakuremino.formats import SUFFIXES, read_document
-from kakuremino.formats.base import ExtractedDoc, FormatError
+from kakuremino.formats.base import EXTRAS_HEADING, ExtractedDoc, FormatError
 from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS, EntityType, Source
 from kakuremino.normalize import word_key, word_pattern
@@ -65,10 +65,16 @@ def _load_upload(config: Config) -> None:
     st.session_state.input_doc = doc
 
 
-def _loaded_doc(text: str) -> ExtractedDoc | None:
-    """読みこんだファイルの内容。はりつけた文章や、読みこんだ後に書きかえた文章なら None。"""
+def _loaded_doc() -> ExtractedDoc | None:
+    """最後に読みこんだファイル。読みこんだ後に文章を書きかえても、注意は残す。"""
     doc = st.session_state.get("input_doc")
-    return doc if isinstance(doc, ExtractedDoc) and doc.text == text else None
+    return doc if isinstance(doc, ExtractedDoc) else None
+
+
+def _extras_start(text: str) -> int | None:
+    """本文以外の情報が始まる位置（見出しの行）。"""
+    pos = text.rfind(f"\n{EXTRAS_HEADING}\n")
+    return pos + 1 if pos >= 0 else None
 
 
 def _render_input(config: Config) -> None:
@@ -88,7 +94,7 @@ def _render_input(config: Config) -> None:
         if error := st.session_state.pop("upload_error", None):
             st.error(error)
         text = st.text_area("または、文章をはりつける", height=320, key="input_text")
-        if doc := _loaded_doc(text):
+        if doc := _loaded_doc():
             for notice in doc.notices:
                 st.warning(notice, icon="⚠️")
         if st.button("かくす言葉をさがす", type="primary", disabled=not text.strip()):
@@ -113,7 +119,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
     old = state.mask()
     same = old.text == text
     manual = [s for s in old.spans if same and s.source is Source.MANUAL]
-    doc = _loaded_doc(text)
+    doc = _loaded_doc()
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,
@@ -121,8 +127,8 @@ def _detect(text: str, file_name: str, config: Config) -> None:
         spans=detection.spans + manual,
         disabled=old.disabled if same else set(),
         warnings=detection.warnings,
-        notices=doc.notices if doc else (old.notices if same else []),
-        extras_start=doc.extras_start if doc else (old.extras_start if same else None),
+        notices=doc.notices if doc else [],
+        extras_start=_extras_start(text),
     )
     st.rerun()
 
