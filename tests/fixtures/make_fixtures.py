@@ -57,16 +57,54 @@ def two_columns() -> bytes:
     return bytes(doc.tobytes())
 
 
+def _draw_table(page: pymupdf.Page, top: float = 300) -> None:
+    for r, row in enumerate(TABLE):
+        for c, value in enumerate(row):
+            rect = pymupdf.Rect(72 + c * 120, top + r * 20, 72 + (c + 1) * 120, top + (r + 1) * 20)
+            page.draw_rect(rect, color=(0, 0, 0), width=0.5)
+            page.insert_text((rect.x0 + 4, rect.y1 - 6), value, fontname=FONT, fontsize=10)
+
+
 def with_table() -> bytes:
     doc = pymupdf.open()
     page = doc.new_page(width=A4[0], height=A4[1])
     page.insert_text((72, 80), "表の前の文章", fontname=FONT, fontsize=11)
-    for r, row in enumerate(TABLE):
-        for c, value in enumerate(row):
-            rect = pymupdf.Rect(72 + c * 120, 100 + r * 20, 72 + (c + 1) * 120, 100 + (r + 1) * 20)
-            page.draw_rect(rect, color=(0, 0, 0), width=0.5)
-            page.insert_text((rect.x0 + 4, rect.y1 - 6), value, fontname=FONT, fontsize=10)
+    _draw_table(page, top=100)
     page.insert_text((72, 200), "表の後の文章", fontname=FONT, fontsize=11)
+    return bytes(doc.tobytes())
+
+
+def rotated_table(rotation: int, crop: tuple[float, float, float, float] | None = None) -> bytes:
+    """回転（/Rotate）や CropBox のあるページに、表と本文を置く。"""
+    doc = pymupdf.open()
+    page = doc.new_page(width=A4[0], height=A4[1])
+    page.insert_text((72, 200), "表の前の文章", fontname=FONT, fontsize=11)
+    _draw_table(page)
+    page.insert_text((72, 400), "表の後の文章", fontname=FONT, fontsize=11)
+    if crop:
+        page.set_cropbox(pymupdf.Rect(*crop))
+    page.set_rotation(rotation)
+    return bytes(doc.tobytes())
+
+
+def landscape_slides() -> bytes:
+    """横向きのスライドを、縦長のページ＋回転で保存したもの。各ページの下にページ番号。
+
+    文字は、回転したページの上で正立して見えるように書く。
+    """
+    doc = pymupdf.open()
+    for n in range(1, 3):
+        page = doc.new_page(width=A4[0], height=A4[1])
+        page.set_rotation(90)
+
+        def put(x: float, y: float, text: str, size: float, page: pymupdf.Page = page) -> None:
+            # 見た目の座標（横842×縦595）を、回転前の座標にもどして書く
+            point = pymupdf.Point(x, y) * page.derotation_matrix
+            page.insert_text(point, text, fontname=FONT, fontsize=size, rotate=90)
+
+        put(72, 100, f"スライド{n}のタイトル", 20)
+        put(72, 470, "下のほうの本文", 11)
+        put(800, 580, str(n), 9)
     return bytes(doc.tobytes())
 
 
@@ -123,6 +161,8 @@ ALL = {
     "one_column": one_column,
     "two_columns": two_columns,
     "with_table": with_table,
+    "rotated_table": lambda: rotated_table(90, (30, 50, 500, 700)),
+    "landscape_slides": landscape_slides,
     "vertical": vertical,
     "multi_page": multi_page,
     "with_extras": with_extras,

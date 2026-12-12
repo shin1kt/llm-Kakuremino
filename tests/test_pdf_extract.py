@@ -45,6 +45,29 @@ def test_table_becomes_markdown_without_duplicates() -> None:
     assert body.count("山田太郎") == 1
 
 
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("crop", [None, (30, 50, 500, 700)])
+def test_table_on_rotated_or_cropped_page(
+    rotation: int, crop: tuple[float, float, float, float] | None
+) -> None:
+    body = read(fx.rotated_table(rotation, crop)).body
+    assert "| 山田太郎 | 1,000円 |" in body
+    assert body.count("山田太郎") == 1
+    assert "表の前の文章" in body
+    assert "表の後の文章" in body
+
+
+def test_landscape_slides_use_rotated_page_size() -> None:
+    body = read(fx.landscape_slides()).body
+    # 下のほうの本文は、フッターとみなされずに各ページに残る
+    assert body.count("下のほうの本文") == 2
+    assert in_order(
+        body, "<!-- page 1 -->", "スライド1のタイトル", "下のほうの本文", "<!-- page 2 -->"
+    )
+    assert "1" not in body.splitlines()
+    assert extract.COMMON_HEADING not in body
+
+
 def test_vertical_text_reads_right_to_left() -> None:
     assert in_order(read(fx.vertical()).body, *fx.VERTICAL)
 
@@ -110,6 +133,15 @@ def test_encrypted_pdf_is_reported() -> None:
     data = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o")
     with pytest.raises(FormatError, match="パスワード"):
         read(data)
+
+
+def test_damaged_content_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("damaged")
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", broken)
+    with pytest.raises(FormatError, match="PDFとして読めません"):
+        read(fx.one_column())
 
 
 def test_unknown_suffix_is_rejected() -> None:

@@ -1,6 +1,16 @@
-"""PyMuPDF（本文・メタデータなど）と pdfplumber（表）による読み取り。"""
+"""PyMuPDF（本文・メタデータなど）と pdfplumber（表）による読み取り。
+
+座標は、ページごとに「文字が正立して読める向き」（読む向き）にそろえ、CropBox の左上を原点にする。
+ふつうは回転（/Rotate）を反映した見た目の向きだが、回転のせいで文字が横倒しに見える
+ページ（回転前の向きで正立している）は、回転前の向きで読む。
+PyMuPDF の get_text は回転前・CropBox 基準の座標を、pdfplumber は回転後・MediaBox 基準の
+座標を返すので、どちらもここで変換する。
+"""
 
 import io
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any
 
 import pdfplumber
 import pymupdf
@@ -15,6 +25,8 @@ from kakuremino.formats.pdf.backend import (
     PdfReadError,
     Table,
 )
+
+BROKEN = "PDFとして読めません。ファイルが壊れていないか確かめてください"
 
 METADATA_LABELS = {
     "title": "タイトル",
@@ -33,39 +45,139 @@ def _clip(b: BBox, page: BBox) -> BBox:
     return (max(b[0], page[0]), max(b[1], page[1]), min(b[2], page[2]), min(b[3], page[3]))
 
 
-def _image_ratio(page: pymupdf.Page) -> float:
-    rect = tuple(page.rect)
+def _turn(direction: tuple[float, float], rotation: int) -> tuple[float, float]:
+    """向きのベクトルを、ページを rotation 度回したときの見た目の向きにする。"""
+    dx, dy = direction
+    return {0: (dx, dy), 90: (-dy, dx), 180: (-dx, -dy), 270: (dy, -dx)}[rotation % 360]
+
+
+def _axis(direction: tuple[float, float]) -> tuple[int, int]:
+    dx, dy = direction
+    if abs(dx) >= abs(dy):
+        return (1 if dx > 0 else -1, 0)
+    return (0, 1 if dy > 0 else -1)
+
+
+@dataclass(frozen=True)
+class _Frame:
+    """読む向き。回転前の座標から、読む向きの座標への変換。"""
+
+    rotation: int
+    matrix: pymupdf.Matrix
+    width: float
+    height: float
+
+    @classmethod
+    def of(cls, page: pymupdf.Page, rotation: int) -> "_Frame":
+        w, h = page.cropbox.width, page.cropbox.height
+        matrix, size = {
+            0: ((1, 0, 0, 1, 0, 0), (w, h)),
+            90: ((0, 1, -1, 0, h, 0), (h, w)),
+            180: ((-1, 0, 0, -1, w, h), (w, h)),
+            270: ((0, -1, 1, 0, 0, w), (h, w)),
+        }[rotation]
+        return cls(rotation, pymupdf.Matrix(*matrix), *size)
+
+    def bbox(self, bbox: BBox) -> BBox:
+        r = pymupdf.Rect(bbox) * self.matrix
+        return (r.x0, r.y0, r.x1, r.y1)
+
+
+def _choose_rotation(page: pymupdf.Page, raw_lines: list[dict[str, Any]]) -> int:
+    """文字が正立して読める向き。決められなければ、見た目の向き（/Rotate）。"""
+    rotation = int(page.rotation) % 360
+    count: Counter[tuple[int, int]] = Counter()
+    for line in raw_lines:
+        count[_axis(line["dir"])] += sum(len(span["text"].strip()) for span in line["spans"])
+    if not count:
+        return rotation
+    main = count.most_common(1)[0][0]
+    seen = _axis(_turn(main, rotation))
+    # 見た目で横書き（左→右）なら、そのまま。上→下は、回転していないページなら縦書きとみなす
+    # （回転したページでの上→下は、回転前に横書きだった文字が横倒しになったもの）
+    if seen == (1, 0) or (seen == (0, 1) and rotation == 0):
+        return rotation
+    return next(r for r in (0, 90, 180, 270) if _axis(_turn(main, r)) == (1, 0))
+
+
+def _raw_lines(page: pymupdf.Page) -> list[list[dict[str, Any]]]:
+    """テキストのブロックごとの行。"""
+    return [
+        raw["lines"] for raw in page.get_text("dict", sort=False)["blocks"] if raw.get("type") == 0
+    ]
+
+
+def _image_ratio(page: pymupdf.Page, frame: _Frame) -> float:
+    rect = (0.0, 0.0, frame.width, frame.height)
     total = _area(rect)
     if not total:
         return 0.0
     # 画像が重なっていると多めに数えるが、スキャンページの判定には十分
-    areas = [_area(_clip(tuple(info["bbox"]), rect)) for info in page.get_image_info()]
+    areas = [_area(_clip(frame.bbox(tuple(info["bbox"])), rect)) for info in page.get_image_info()]
     return min(1.0, sum(areas) / total)
 
 
-def _blocks(page: pymupdf.Page) -> list[Block]:
+def _blocks(raw_blocks: list[list[dict[str, Any]]], frame: _Frame) -> list[Block]:
     blocks: list[Block] = []
-    for raw in page.get_text("dict", sort=False)["blocks"]:
-        if raw.get("type") != 0:
-            continue
+    for raw_lines in raw_blocks:
         lines: list[Line] = []
-        for raw_line in raw["lines"]:
+        for raw_line in raw_lines:
             text = "".join(span["text"] for span in raw_line["spans"])
             if not text.strip():
                 continue
-            dx, dy = raw_line["dir"]
-            lines.append(Line(text, tuple(raw_line["bbox"]), vertical=abs(dy) > abs(dx)))
+            dx, dy = _turn(raw_line["dir"], frame.rotation)
+            lines.append(Line(text, frame.bbox(tuple(raw_line["bbox"])), abs(dy) > abs(dx)))
         if lines:
             blocks.append(Block(lines))
     return blocks
 
 
-def _tables(page: pdfplumber.page.Page) -> list[Table]:
+def _unrotate(
+    x: float, y: float, rotation: int, width: float, height: float
+) -> tuple[float, float]:
+    """回転後の座標を、回転前の座標にもどす。width, height は回転前の大きさ。"""
+    if rotation == 90:
+        return y, height - x
+    if rotation == 180:
+        return width - x, height - y
+    if rotation == 270:
+        return width - y, x
+    return x, y
+
+
+def _from_plumber(
+    bbox: BBox, plumber: pdfplumber.page.Page, page: pymupdf.Page, frame: _Frame
+) -> BBox:
+    """pdfplumber の座標（frame の向きに回転・MediaBox 基準）を、読む向きの座標にする。"""
+    width, height = float(plumber.width), float(plumber.height)
+    if frame.rotation in (90, 270):
+        width, height = height, width
+    corners = [
+        _unrotate(x, y, frame.rotation, width, height) for x in bbox[0::2] for y in bbox[1::2]
+    ]
+    crop = page.cropbox
+    xs = [x - crop.x0 for x, _ in corners]
+    ys = [y - crop.y0 for _, y in corners]
+    return frame.bbox((min(xs), min(ys), max(xs), max(ys)))
+
+
+def _tables(plumber: pdfplumber.page.Page, page: pymupdf.Page, frame: _Frame) -> list[Table]:
     tables = []
-    for t in page.find_tables():
-        x0, top, x1, bottom = t.bbox
-        tables.append(Table((float(x0), float(top), float(x1), float(bottom)), t.extract()))
+    for t in plumber.find_tables():
+        x0, top, x1, bottom = (float(v) for v in t.bbox)
+        bbox = _from_plumber((x0, top, x1, bottom), plumber, page, frame)
+        tables.append(Table(bbox, t.extract()))
     return tables
+
+
+def _turned(data: bytes, rotations: list[int]) -> bytes:
+    """表を正立した向きで読めるよう、各ページの回転を読む向きに変えたコピー。"""
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        if all(p.rotation % 360 == r for p, r in zip(doc.pages(), rotations, strict=True)):
+            return data
+        for page, rotation in zip(doc.pages(), rotations, strict=True):
+            page.set_rotation(rotation)
+        return bytes(doc.tobytes())
 
 
 def _extras(doc: pymupdf.Document) -> list[Extra]:
@@ -97,28 +209,45 @@ class PyMuPdfBackend:
     def read(self, data: bytes) -> PdfContent:
         try:
             doc = pymupdf.open(stream=data, filetype="pdf")
-        except (pymupdf.FileDataError, RuntimeError, ValueError) as e:
-            raise PdfReadError(
-                "PDFとして読めません。ファイルが壊れていないか確かめてください"
-            ) from e
+        except Exception as e:
+            raise PdfReadError(BROKEN) from e
         with doc:
             if doc.needs_pass:
                 raise PdfReadError(
                     "パスワードのかかったPDFは読めません。解除してから読みこんでください"
                 )
             try:
-                with pdfplumber.open(io.BytesIO(data)) as plumber:
-                    tables = [_tables(p) for p in plumber.pages]
-            except Exception:  # 表が取れなくても、本文は表の中の文字も含めて読める
-                tables = [[] for _ in range(doc.page_count)]
-            pages = [
+                return self._read(doc, data)
+            except Exception as e:
+                # 開けても、中身の一部が壊れていることがある
+                raise PdfReadError(BROKEN) from e
+
+    def _read(self, doc: pymupdf.Document, data: bytes) -> PdfContent:
+        pages = list(doc.pages())
+        raw = [_raw_lines(page) for page in pages]
+        frames = [
+            _Frame.of(page, _choose_rotation(page, [ln for block in blocks for ln in block]))
+            for page, blocks in zip(pages, raw, strict=True)
+        ]
+        tables: list[list[Table]] = [[] for _ in pages]
+        try:
+            turned = _turned(data, [f.rotation for f in frames])
+            with pdfplumber.open(io.BytesIO(turned)) as plumber:
+                for i, pl_page in enumerate(plumber.pages[: len(pages)]):
+                    tables[i] = _tables(pl_page, pages[i], frames[i])
+        except Exception:  # 表が取れなくても、本文は表の中の文字も含めて読める
+            tables = [[] for _ in pages]
+        return PdfContent(
+            [
                 Page(
-                    width=page.rect.width,
-                    height=page.rect.height,
-                    blocks=_blocks(page),
-                    tables=tables[page.number] if page.number < len(tables) else [],
-                    image_ratio=_image_ratio(page),
+                    width=frame.width,
+                    height=frame.height,
+                    blocks=_blocks(blocks, frame),
+                    tables=page_tables,
+                    image_ratio=_image_ratio(page, frame),
                 )
-                for page in doc.pages()
-            ]
-            return PdfContent(pages, _extras(doc), attachments=doc.embfile_count())
+                for page, blocks, frame, page_tables in zip(pages, raw, frames, tables, strict=True)
+            ],
+            _extras(doc),
+            attachments=doc.embfile_count(),
+        )
