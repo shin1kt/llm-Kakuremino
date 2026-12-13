@@ -64,27 +64,45 @@ def _inside(bbox: BBox, area: BBox) -> bool:
     return area[0] - 1 <= cx <= area[2] + 1 and area[1] - 1 <= cy <= area[3] + 1
 
 
-# 行末・行頭がこの文字なら、メールアドレス・URL・電話番号・金額などの途中で折り返したとみなす
-_BREAK_CHARS = "@./:-_~%+=#?&,"
 # 「@」のあとにドットがないメールアドレス、ホスト名にドットがない URL は、途中で切れている
 _UNFINISHED = re.compile(r"(?:[^\s@]+@[^\s.]*|https?://[^\s.]*)")
+_NUMBER_HEAD = re.compile(r"[\d()+][\d()\-]*-")  # 「03-1234-」
+_AMOUNT_HEAD = re.compile(r"\d{1,3}(?:,\d{3})*,")  # 「1,000,」
+_LOCAL_PART = re.compile(r"[\w.+\-]+")  # メールアドレスの「@」の前
+
+
+def _is_address(token: str) -> bool:
+    return "@" in token or "://" in token or token.lower().startswith("www.")
 
 
 def is_token_break(before: str, after: str) -> bool:
-    """行の切れ目が、英数字の語（メールアドレスや電話番号など）の途中か。
+    """行の切れ目が、メールアドレス・URL・電話番号・金額の途中か。
 
-    途中で切れた語に空白や改行が入ると、正規表現で検出できなくなる。
-    2行に分けて書いた別々の値（電話番号とFAX番号など）は、くっつけないよう途中とみなさない。
+    途中で切れた語に空白や改行が入ると、正規表現で検出できなくなる。それとわかる形のとき
+    だけ途中とみなす。区切り線や「No.」「Ltd.」のあとの行、2行に分けて書いた別々の値
+    （電話番号とFAX番号など）は、くっつけると検出できなくなるのでつながない。
     """
-    if not (before and after and before[-1].isascii() and after[0].isascii()):
+    if not (before.strip() and after.strip()) or before[-1].isspace() or after[0].isspace():
         return False
-    if before[-1].isspace() or after[0].isspace():
+    last, first = before.split()[-1], after.split()[0]
+    if not (last.isascii() and first[0].isascii()):
         return False
-    return (
-        before[-1] in _BREAK_CHARS
-        or after[0] in _BREAK_CHARS
-        or _UNFINISHED.fullmatch(before.split()[-1]) is not None
-    )
+    if not (any(c.isalnum() for c in last) and any(c.isalnum() for c in first)):
+        return False
+    if _UNFINISHED.fullmatch(last):
+        return True
+    end, head = last[-1], first[0]
+    if end == "-" and _NUMBER_HEAD.fullmatch(last):
+        return head.isdigit()
+    if end == "," and _AMOUNT_HEAD.fullmatch(last):
+        return head.isdigit()
+    if end in "./:_~%+=#?&" and _is_address(last):
+        return True
+    if head == "@":
+        return _LOCAL_PART.fullmatch(last) is not None
+    if head in "./" and _is_address(last):
+        return True
+    return head == "-" and last.isdigit() and first[1:2].isdigit()
 
 
 def _joint(before: str, after: str) -> str:

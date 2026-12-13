@@ -424,3 +424,29 @@ def test_pdf_without_pages_is_reported() -> None:
 
     with pytest.raises(FormatError, match="ページがありません"):
         extract.extract_bytes(b"", PdfConfig(), Backend())
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "joined"),
+    [
+        ("sato@exam", "ple.com", True),
+        ("sato@example.", "com", True),
+        ("sato", "@example.com", True),
+        ("https://example.com/", "path", True),
+        ("https://exam", "ple.com", True),
+        ("www.example.", "com", True),
+        ("TEL 03-1234-", "5678", True),
+        ("1,000,", "000円", True),
+        ("0312", "-345678", True),
+        ("--------------------", "03-1234-5678", False),
+        ("No.", "09012345678", False),
+        ("Co., Ltd.", "Next", False),
+        ("03-1234-5678", "03-9876-5432", False),
+        ("taro@example.com", "hanako@example.com", False),
+        ("Hello,", "world", False),
+        ("100", "200", False),
+        ("株式会社テ", "スト", False),
+    ],
+)
+def test_token_breaks(before: str, after: str, joined: bool) -> None:
+    assert extract.is_token_break(before, after) is joined
