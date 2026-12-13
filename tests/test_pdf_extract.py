@@ -1,3 +1,6 @@
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pymupdf
 import pytest
 
@@ -191,17 +194,17 @@ def test_full_width_block_separates_column_groups() -> None:
 
 def test_table_cells_are_escaped() -> None:
     table = Table((0, 0, 100, 100), [["a|b", None], ["改\n行", "x"]])
-    assert extract.table_markdown(table) == "| a\\|b |  |\n| --- | --- |\n| 改 行 | x |"
+    assert extract.table_markdown(table) == "| a\\|b |  |\n| --- | --- |\n| 改行 | x |"
 
 
 @pytest.mark.parametrize("text", ["3", "- 3 -", "3 / 10", "p.3", "Page 3", "3ページ", "３"])
 def test_page_numbers(text: str) -> None:
-    assert extract.is_page_number(text)
+    assert extract.is_page_number(text, 10)
 
 
-@pytest.mark.parametrize("text", ["第3章", "2026年", "03-1234", "合計3"])
+@pytest.mark.parametrize("text", ["第3章", "2026年", "03-1234", "合計3", "2024", "1000001", "11"])
 def test_not_page_numbers(text: str) -> None:
-    assert not extract.is_page_number(text)
+    assert not extract.is_page_number(text, 10)
 
 
 def test_page_number_on_single_page_is_removed_but_other_footer_kept() -> None:
@@ -238,3 +241,75 @@ def test_two_columns_with_one_line_per_block() -> None:
     assert in_order(
         body, *(f"左{i}行目" for i in range(rows)), *(f"右{i}行目" for i in range(rows))
     )
+
+
+def test_vertical_cell_is_joined_without_spaces() -> None:
+    table = Table(
+        (0, 0, 100, 100), [["氏\n名", "山\n田\n太\n郎"], ["Tokyo\nOffice", "東京\nOffice"]]
+    )
+    md = extract.table_markdown(table)
+    assert "| 氏名 | 山田太郎 |" in md
+    assert "| Tokyo Office | 東京 Office |" in md
+
+
+def test_margin_lines_differing_in_numbers_stay_on_their_pages() -> None:
+    def page(total: str, number: int) -> Page:
+        return page_of(
+            Block([line("本文", 60, 300, 200, 312)]),
+            Block([line(total, 60, 760, 200, 772)]),
+            Block([line(f"社外秘 {number}/2", 400, 780, 540, 792)]),
+        )
+
+    body = extract.to_document(
+        PdfContent([page("合計 150,000円", 1), page("合計 98,000円", 2)]), PdfConfig()
+    ).body
+    assert in_order(body, "<!-- page 1 -->", "合計 150,000円", "<!-- page 2 -->", "合計 98,000円")
+    # ページ番号だけがちがうフッターは、共通のものとして1回だけ出す
+    assert body.count("社外秘") == 1
+    assert in_order(body, extract.COMMON_HEADING, "社外秘 1/2", "<!-- page 1 -->")
+
+
+def test_numbers_in_margin_larger_than_page_count_are_kept() -> None:
+    page = page_of(
+        Block([line("本文", 60, 300, 200, 312)]),
+        Block([line("2024", 60, 780, 100, 792)]),
+        Block([line("1", 290, 780, 300, 792)]),
+    )
+    lines = body_of(page).splitlines()
+    assert "2024" in lines
+    assert "1" not in lines
+
+
+def test_page_without_readable_text_is_reported() -> None:
+    outlined = Page(width=600, height=800, blocks=[], drawings=500)
+    blank = Page(width=600, height=800, blocks=[])
+    text = Page(width=600, height=800, blocks=[Block([line("あ" * 30, 60, 300, 400, 312)])])
+    doc = extract.to_document(PdfContent([text, outlined, blank]), PdfConfig())
+    assert doc.notices == [
+        "2ページは、文字をほとんど読み取れませんでした。文字が図形や画像になっている"
+        "おそれがあります。元の資料と見くらべて、抜けている文字がないか確かめてください。"
+    ]
+    empty = extract.to_document(PdfContent([blank]), PdfConfig())
+    assert empty.notices == [
+        "PDFから文字を読み取れませんでした。元の資料と見くらべて確かめてください。"
+    ]
+
+
+def test_sideways_table_on_upright_page_is_not_reversed() -> None:
+    body = read(fx.sideways_table()).body
+    assert "郎太田山" not in body.replace(" ", "")
+    assert "山田太郎" in body
+
+
+def test_reading_is_serialized() -> None:
+    from kakuremino.formats.pdf import pymupdf_backend
+
+    with ThreadPoolExecutor(1) as pool:
+        assert pymupdf_backend._LOCK.acquire(blocking=False)
+        try:
+            future = pool.submit(read, fx.one_column())
+            time.sleep(0.2)
+            assert not future.done()
+        finally:
+            pymupdf_backend._LOCK.release()
+        assert "山田太郎" in future.result(timeout=5).body

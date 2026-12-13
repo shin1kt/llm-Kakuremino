@@ -118,6 +118,25 @@ def landscape_slides() -> bytes:
     return bytes(doc.tobytes())
 
 
+def sideways_table() -> bytes:
+    """縦長のページの本文の中に、反時計回りに90度回した表を置く（ページの回転はなし）。"""
+    doc = pymupdf.open()
+    page = doc.new_page(width=A4[0], height=A4[1])
+    for i in range(6):
+        page.insert_text((72, 80 + i * 16), f"本文の{i}行目です。", fontname=FONT, fontsize=11)
+    for r, row in enumerate(TABLE):
+        for c, value in enumerate(row):
+            # 回した表：行は左から右へ、列は下から上へ並ぶ
+            rect = pymupdf.Rect(
+                100 + r * 20, 600 - (c + 1) * 120, 100 + (r + 1) * 20, 600 - c * 120
+            )
+            page.draw_rect(rect, color=(0, 0, 0), width=0.5)
+            page.insert_text(
+                (rect.x1 - 6, rect.y1 - 4), value, fontname=FONT, fontsize=10, rotate=90
+            )
+    return bytes(doc.tobytes())
+
+
 def vertical() -> bytes:
     doc = pymupdf.open()
     page = doc.new_page(width=A4[0], height=A4[1])
@@ -173,6 +192,7 @@ ALL = {
     "with_table": with_table,
     "rotated_table": lambda: rotated_table(90, (30, 50, 500, 700)),
     "landscape_slides": landscape_slides,
+    "sideways_table": sideways_table,
     "vertical": vertical,
     "multi_page": multi_page,
     "with_extras": with_extras,

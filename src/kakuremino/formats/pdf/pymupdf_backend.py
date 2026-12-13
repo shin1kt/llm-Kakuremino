@@ -8,6 +8,7 @@ PyMuPDF の get_text は回転前・CropBox 基準の座標を、pdfplumber は�
 """
 
 import io
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
@@ -171,7 +172,10 @@ def _from_plumber(
 
 def _tables(plumber: pdfplumber.page.Page, page: pymupdf.Page, frame: _Frame) -> list[Table]:
     tables = []
-    for t in plumber.find_tables():
+    # 横倒しの文字（正立していない文字）は表に入れない。逆順に取り出されて検出できないため。
+    # その文字は PyMuPDF が正しい順で読み、本文に残る
+    upright = plumber.filter(lambda o: o.get("object_type") != "char" or o.get("upright", True))
+    for t in upright.find_tables():
         x0, top, x1, bottom = (float(v) for v in t.bbox)
         bbox = _from_plumber((x0, top, x1, bottom), plumber, page, frame)
         tables.append(Table(bbox, t.extract()))
@@ -212,8 +216,16 @@ def _extras(doc: pymupdf.Document) -> list[Extra]:
     return extras
 
 
+# PyMuPDF は、別々の文書でも複数のスレッドから同時に使えない（画面は利用者ごとにスレッドが分かれる）
+_LOCK = threading.Lock()
+
+
 class PyMuPdfBackend:
     def read(self, data: bytes) -> PdfContent:
+        with _LOCK:
+            return self._open_and_read(data)
+
+    def _open_and_read(self, data: bytes) -> PdfContent:
         try:
             doc = pymupdf.open(stream=data, filetype="pdf")
         except Exception as e:
@@ -254,6 +266,7 @@ class PyMuPdfBackend:
                     blocks=_blocks(blocks, frame),
                     tables=page_tables,
                     image_ratio=_image_ratio(page, frame),
+                    drawings=len(page.get_cdrawings()),
                 )
                 for page, blocks, frame, page_tables in zip(pages, raw, frames, tables, strict=True)
             ],

@@ -45,6 +45,8 @@ class Page:
     tables: list[Table] = field(default_factory=list)
     # 画像が覆っている面積（ページの面積に対する割合、0〜1）
     image_ratio: float = 0.0
+    # 図形（線や塗り）の数。文字がアウトラインになったページの判定に使う
+    drawings: int = 0
 
 
 @dataclass(frozen=True)

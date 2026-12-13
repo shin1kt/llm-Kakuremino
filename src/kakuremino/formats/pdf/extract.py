@@ -27,6 +27,8 @@ from kakuremino.normalize import nfkc
 
 # ページの上下このくらいの範囲を、ヘッダー・フッターの候補にする
 MARGIN_RATIO = 0.12
+# 文字がほとんどないページで、図形がこれ以上あれば、文字がアウトラインになっているとみなす
+OUTLINE_DRAWINGS = 20
 # 1行ずつの段落が、ページ幅のこの割合以上なら段の幅いっぱいの行とみなす（2段組みの判定）
 COLUMN_WIDTH_RATIO = 0.3
 # スキャンページとみなす、画像がページを覆う割合
@@ -60,8 +62,22 @@ def _inside(bbox: BBox, area: BBox) -> bool:
     return area[0] - 1 <= cx <= area[2] + 1 and area[1] - 1 <= cy <= area[3] + 1
 
 
+def _join_lines(text: str) -> str:
+    """セルの中の改行をつなぐ。日本語どうしの間は詰め、英数字の間は空白にする。
+
+    縦書きのセルは1字ずつ改行されて取り出されるので、詰めないと「山 田 太 郎」になる。
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    out = ""
+    for ln in lines:
+        if out and (out[-1].isascii() or ln[0].isascii()):
+            out += " "
+        out += " ".join(ln.split())
+    return out
+
+
 def _cell(value: str | None) -> str:
-    return " ".join((value or "").split()).replace("|", r"\|")
+    return _join_lines(value or "").replace("|", r"\|")
 
 
 def _squeeze(text: str) -> str:
@@ -176,19 +192,35 @@ def _in_margin(item: _Item, page: Page) -> bool:
     )
 
 
-def _margin_key(item: _Item) -> tuple[int, int, str]:
-    # 位置は少しずれても同じとみなし、数字（日付やページ番号）の違いは無視する
-    shape = re.sub(r"\d+", "#", "".join(nfkc(item.text).split()))
+def _margin_key(item: _Item, number: int) -> tuple[int, int, str]:
+    # 位置は少しずれても同じとみなし、ページ番号（そのページの番号の数字）の違いは無視する
+    shape = re.sub(rf"(?<!\d){number}(?!\d)", "#", "".join(nfkc(item.text).split()), count=1)
     return round(item.bbox[0] / 10), round(item.bbox[1] / 10), shape
 
 
-def is_page_number(text: str) -> bool:
-    return _PAGE_NUMBER.fullmatch(nfkc(text).strip()) is not None
+def is_page_number(text: str, pages: int) -> bool:
+    """ページ番号の形で、数字がページ数をこえないもの（「2024」や金額を消さないため）。"""
+    text = nfkc(text).strip()
+    if _PAGE_NUMBER.fullmatch(text) is None:
+        return False
+    first = re.search(r"\d+", text)
+    return first is not None and int(first.group()) <= pages
+
+
+def _chars(items: list[_Item]) -> int:
+    return sum(len("".join(i.text.split())) for i in items)
 
 
 def _scanned(page: Page, items: list[_Item], threshold: int) -> bool:
-    chars = sum(len("".join(i.text.split())) for i in items)
-    return chars < threshold and page.image_ratio >= SCAN_IMAGE_RATIO
+    return _chars(items) < threshold and page.image_ratio >= SCAN_IMAGE_RATIO
+
+
+def _unreadable(page: Page, items: list[_Item], threshold: int) -> bool:
+    """スキャンではないが、文字がほとんどなく、図形や画像があるページ。
+
+    文字をアウトライン（図形）にした PDF などで、文字があるのに読み取れない。
+    """
+    return _chars(items) < threshold and (page.drawings >= OUTLINE_DRAWINGS or page.image_ratio > 0)
 
 
 def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
@@ -197,30 +229,35 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
     # 複数のページで同じ位置に出る文字列は、ヘッダー・フッターとして1回だけ出す
     seen_on = Counter(
         key
-        for page, items in pages
-        for key in {_margin_key(i) for i in items if _in_margin(i, page)}
+        for number, (page, items) in enumerate(pages, start=1)
+        for key in {_margin_key(i, number) for i in items if _in_margin(i, page)}
     )
-    common: list[str] = []
+    # 同じヘッダー・フッターは、最初に出たページの文字列で1回だけ出す
+    common: dict[tuple[int, int, str], str] = {}
     bodies: list[str] = []
     scanned: list[int] = []
+    unreadable: list[int] = []
+    threshold = config.scan_text_threshold
     for number, (page, items) in enumerate(pages, start=1):
         body: list[_Item] = []
         for item in items:
             if _in_margin(item, page):
-                if is_page_number(item.text):
+                if is_page_number(item.text, len(pages)):
                     continue
-                if len(pages) > 1 and seen_on[_margin_key(item)] > 1:
-                    if item.text not in common:
-                        common.append(item.text)
+                key = _margin_key(item, number)
+                if len(pages) > 1 and seen_on[key] > 1:
+                    common.setdefault(key, item.text)
                     continue
             body.append(item)
         mark = page_mark(number)
-        if _scanned(page, items, config.scan_text_threshold):
+        if _scanned(page, items, threshold):
             scanned.append(number)
             mark = f"<!-- page {number}: スキャンした画像のため、文字を読み取れません -->"
+        elif _unreadable(page, items, threshold):
+            unreadable.append(number)
         bodies.append("\n\n".join([mark, *(i.text for i in reading_order(page, body))]))
 
-    parts = [COMMON_HEADING, *common] if common else []
+    parts = [COMMON_HEADING, *common.values()] if common else []
     notices: list[str] = []
     if scanned:
         listed = "、".join(map(str, scanned))
@@ -229,6 +266,15 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
             "OCRはまだ使えないため、このページの文字はさがす対象にも、クラウドAIにわたす"
             "テキストにも入りません。"
         )
+    if unreadable:
+        listed = "、".join(map(str, unreadable))
+        notices.append(
+            f"{listed}ページは、文字をほとんど読み取れませんでした。文字が図形や画像に"
+            "なっているおそれがあります。元の資料と見くらべて、抜けている文字がないか"
+            "確かめてください。"
+        )
+    elif not scanned and pages and not any(_chars(items) for _, items in pages):
+        notices.append("PDFから文字を読み取れませんでした。元の資料と見くらべて確かめてください。")
     if content.attachments:
         notices.append(
             f"PDFに添付ファイルが{content.attachments}件あります。添付ファイルの中身は"
