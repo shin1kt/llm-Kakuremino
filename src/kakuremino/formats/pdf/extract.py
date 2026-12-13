@@ -65,10 +65,14 @@ def _inside(bbox: BBox, area: BBox) -> bool:
 
 
 # 「@」のあとにドットがないメールアドレス、ホスト名にドットがない URL は、途中で切れている
-_UNFINISHED = re.compile(r"(?:[^\s@]+@[^\s.]*|https?://[^\s.]*)")
-_NUMBER_HEAD = re.compile(r"[\d()+][\d()\-]*-")  # 「03-1234-」
-_AMOUNT_HEAD = re.compile(r"\d{1,3}(?:,\d{3})*,")  # 「1,000,」
-_LOCAL_PART = re.compile(r"[\w.+\-]+")  # メールアドレスの「@」の前
+# 行末の語のうち、うしろに続く英数字・記号の部分。「メール：taro@」の「taro@」のように、
+# 空白なしでついたラベルを除いて判定する
+_ASCII_TAIL = re.compile(r"[\x21-\x7e]+$")
+# どれも語の末尾にあてて使う。前にラベルがついていてもよいが、語の途中からは始めない
+_UNFINISHED = re.compile(r"(?:[^\s@]+@[^\s.]*|(?<![\w.\-])https?://[^\s.]*)$")
+_NUMBER_HEAD = re.compile(r"(?<![\w.,\-])[\d()+][\d()\-]*-$")  # 「03-1234-」
+_AMOUNT_HEAD = re.compile(r"(?<![\w.,])\d{1,3}(?:,\d{3})*,$")  # 「1,000,」
+_LOCAL_PART = re.compile(r"[\w.+\-]$")  # メールアドレスの「@」の前
 
 
 def _is_address(token: str) -> bool:
@@ -84,22 +88,23 @@ def is_token_break(before: str, after: str) -> bool:
     """
     if not (before.strip() and after.strip()) or before[-1].isspace() or after[0].isspace():
         return False
-    last, first = before.split()[-1], after.split()[0]
-    if not (last.isascii() and first[0].isascii()):
+    tail, first = _ASCII_TAIL.search(before.split()[-1]), after.split()[0]
+    if tail is None or not first[0].isascii():
         return False
+    last = tail.group()
     if not (any(c.isalnum() for c in last) and any(c.isalnum() for c in first)):
         return False
-    if _UNFINISHED.fullmatch(last):
+    if _UNFINISHED.search(last):
         return True
     end, head = last[-1], first[0]
-    if end == "-" and _NUMBER_HEAD.fullmatch(last):
+    if end == "-" and _NUMBER_HEAD.search(last):
         return head.isdigit()
-    if end == "," and _AMOUNT_HEAD.fullmatch(last):
+    if end == "," and _AMOUNT_HEAD.search(last):
         return head.isdigit()
     if end in "./:_~%+=#?&" and _is_address(last):
         return True
     if head == "@":
-        return _LOCAL_PART.fullmatch(last) is not None
+        return _LOCAL_PART.search(last) is not None
     if head in "./" and _is_address(last):
         return True
     return head == "-" and last.isdigit() and first[1:2].isdigit()
