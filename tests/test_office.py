@@ -12,8 +12,8 @@ from openpyxl import load_workbook
 from pptx import Presentation
 
 from kakuremino.formats import read_document
-from kakuremino.formats.base import FormatError
-from kakuremino.formats.office import LeakError, extract_bytes, mask_bytes, restore_bytes
+from kakuremino.formats.base import FormatError, LeakError
+from kakuremino.formats.office import extract_bytes, mask_bytes, restore_bytes
 from kakuremino.formats.office.package import BROKEN, ENCRYPTED
 from kakuremino.formats.office.pieces import Masker, Piece, Slot, coded_piece
 from kakuremino.formats.office.xlsx import HEADER_CODE

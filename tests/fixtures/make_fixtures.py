@@ -186,6 +186,67 @@ def scanned() -> bytes:
     return bytes(doc.tobytes())
 
 
+# マスク済みPDFのテスト用（フェーズ5）
+REDACT_NAME = "山田太郎"
+REDACT_EMAIL = "taro@example.com"
+REDACT_ORG = "株式会社テスト"
+SCAN_LINES = ["担当者は山田太郎です。", "株式会社テストの見積書"]
+SCAN_ORIGIN = (72, 100)  # 1行目の文字の基準点（ポイント）
+SCAN_SIZE = 14
+SCAN_STEP = 30
+
+
+def to_redact() -> bytes:
+    """本文・回転したページ・縦書き・本文以外の情報に、かくす語を入れる。"""
+    doc = pymupdf.open()
+    page = doc.new_page(width=A4[0], height=A4[1])
+    page.insert_text(
+        (72, 100), f"担当は{REDACT_NAME}さんです。連絡先 {REDACT_EMAIL}", fontname=FONT, fontsize=11
+    )
+    page.insert_text((72, 120), f"{REDACT_ORG}の見積書です。", fontname=FONT, fontsize=11)
+    # 行の切れ目をまたぐ語
+    page.insert_text((480, 140), "宛先は山田", fontname=FONT, fontsize=11)
+    page.insert_text((72, 154), "太郎さんです。", fontname=FONT, fontsize=11)
+    page.add_text_annot((300, 300), f"{REDACT_NAME}に確認")
+    page.insert_link(
+        {"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(72, 90, 300, 102), "uri": "mailto:x@y"}
+    )
+    widget = pymupdf.Widget()
+    widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    widget.field_name = "name"
+    widget.field_value = REDACT_NAME
+    widget.rect = pymupdf.Rect(72, 400, 272, 420)
+    page.add_widget(widget)
+    rotated = doc.new_page(width=A4[0], height=A4[1])
+    rotated.insert_text(
+        (72, 100), f"回転したページの{REDACT_NAME}です。", fontname=FONT, fontsize=11
+    )
+    rotated.set_rotation(90)
+    vertical = doc.new_page(width=A4[0], height=A4[1])
+    vertical.insert_text(
+        (400, 100), f"縦書きの{REDACT_NAME}です", fontname=FONT, fontsize=14, rotate=270
+    )
+    doc.set_metadata({"author": REDACT_NAME, "title": REDACT_ORG})
+    doc.set_toc([[1, f"{REDACT_NAME}の件", 1]])
+    doc.embfile_add("memo.txt", REDACT_NAME.encode())
+    return bytes(doc.tobytes())
+
+
+def scanned_text() -> bytes:
+    """1ページ目はふつうの文章、2ページ目は文字を描いた画像（スキャンをまねたもの）。"""
+    doc = pymupdf.open()
+    page = doc.new_page(width=A4[0], height=A4[1])
+    page.insert_text((72, 100), "1ページ目は文字のあるページです。", fontname=FONT, fontsize=11)
+    src = pymupdf.open()
+    paper = src.new_page(width=A4[0], height=A4[1])
+    for i, line in enumerate(SCAN_LINES):
+        point = (SCAN_ORIGIN[0], SCAN_ORIGIN[1] + i * SCAN_STEP)
+        paper.insert_text(point, line, fontname=FONT, fontsize=SCAN_SIZE)
+    image = doc.new_page(width=A4[0], height=A4[1])
+    image.insert_image(image.rect, pixmap=paper.get_pixmap(dpi=200))
+    return bytes(doc.tobytes())
+
+
 ALL = {
     "one_column": one_column,
     "two_columns": two_columns,
@@ -197,6 +258,8 @@ ALL = {
     "multi_page": multi_page,
     "with_extras": with_extras,
     "scanned": scanned,
+    "to_redact": to_redact,
+    "scanned_text": scanned_text,
 }
 
 

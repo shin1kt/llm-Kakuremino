@@ -12,7 +12,7 @@ from pathlib import Path
 
 from kakuremino import log
 from kakuremino.files import write_private
-from kakuremino.formats.base import ExtractedDoc, FormatError
+from kakuremino.formats.base import ExtractedDoc, FormatError, LeakError, MaskedFile
 from kakuremino.formats.office import docx, pptx, xlsx
 from kakuremino.formats.office.common import Content, clear_people, drop_chart_data
 from kakuremino.formats.office.package import BROKEN, Package
@@ -24,31 +24,6 @@ from kakuremino.restore.restorer import restore_edits, restore_text
 from kakuremino.verify.leak_check import find_leaks
 
 SUFFIXES = frozenset({".docx", ".xlsx", ".pptx"})
-
-
-@dataclass(frozen=True)
-class MaskedFile:
-    data: bytes
-    # 書きもどしたときの注意（数値のセルを文字列にしたなど）。原文は含めない
-    notices: list[str]
-
-
-class LeakError(FormatError):
-    """マスクしたファイルに、元の語が残っている。"""
-
-    def __init__(self, tokens: list[str], parts: list[str] | None = None) -> None:
-        self.tokens = tokens
-        self.parts = parts or []
-        more = " など" if len(self.parts) > 3 else ""
-        where = (
-            f"置き換えられない場所（{'、'.join(self.parts[:3])}{more}）に残っています。"
-            if self.parts
-            else "語が段落やセルをまたいでいるおそれがあります。"
-        )
-        super().__init__(
-            f"マスクしたファイルに、{len(tokens)}種類の元の語が残っています"
-            f"（{'、'.join(tokens)}）。{where}ファイルは作りませんでした。"
-        )
 
 
 @dataclass

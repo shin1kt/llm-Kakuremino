@@ -2,7 +2,7 @@
 
 資料の秘匿情報に**手元のPCだけで**ミノをかぶせ（マスク）、クラウドAIの回答からミノを脱がせる（復元）デスクトップ向けアプリです。名前の由来は昔話の「隠れ蓑」。
 
-> **PoC・開発中です。** いま使えるのはテキスト（貼り付け・.txt・.md）、PDF（文字を読み取れるもの。出力はマスク済みテキスト）、Word・Excel・PowerPoint（.docx / .xlsx / .pptx。マスク済みテキストと、書式を保ったマスク済みファイルを出力）です。
+> **PoC・開発中です。** いま使えるのはテキスト（貼り付け・.txt・.md）、PDF（スキャンしたものは OCR で読む。マスク済みテキストと、マスク済みPDFを出力）、Word・Excel・PowerPoint（.docx / .xlsx / .pptx。マスク済みテキストと、書式を保ったマスク済みファイルを出力）です。
 
 - 検出は「辞書・正規表現・ローカルLLM（Ollama）」の3段構え
 - 通信先は手元の Ollama だけ
@@ -12,7 +12,7 @@
 
 ## セットアップ
 
-必要なもの：[uv](https://docs.astral.sh/uv/)、[Ollama](https://ollama.com/)、Tesseract（スキャンPDFを扱う場合のみ）
+必要なもの：[uv](https://docs.astral.sh/uv/)、[Ollama](https://ollama.com/)、Tesseract と日本語の言語データ `jpn`・`jpn_vert`（スキャンPDFを扱う場合のみ。例：`apt install tesseract-ocr tesseract-ocr-jpn tesseract-ocr-jpn-vert`）
 
 ```bash
 ollama pull qwen3:8b
@@ -30,7 +30,7 @@ VS Code の Dev Container でも開発できます（Ollama はホスト側で�
 uv run kakuremino ui       # 画面を起動する（http://127.0.0.1:8501）
 ```
 
-1. **マスク**：資料を貼り付けるか、ファイル（.txt / .md / .pdf / .docx / .xlsx / .pptx）を読みこんで「かくす言葉をさがす」→ 結果を確かめて「ミノをかぶせる」→ コピーしてクラウドAIへ（Office ファイルは、マスク済みファイルもダウンロードできます）
+1. **マスク**：資料を貼り付けるか、ファイル（.txt / .md / .pdf / .docx / .xlsx / .pptx）を読みこんで「かくす言葉をさがす」→ 結果を確かめて「ミノをかぶせる」→ コピーしてクラウドAIへ（PDF・Office ファイルは、マスク済みファイルもダウンロードできます）
 2. **対応表をしまう**：合言葉を決めて保存する（忘れると元に戻せません）
 3. **復元**：AIの返事を貼り付けるか、ファイル（.txt / .md / .docx / .xlsx / .pptx）を読みこんで「ミノを脱がせる」
 
@@ -38,7 +38,7 @@ uv run kakuremino ui       # 画面を起動する（http://127.0.0.1:8501）
 
 ```bash
 uv run kakuremino mask input.md --out masked.md
-uv run kakuremino mask input.pdf --out masked.md   # PDF はテキストにしてマスクする
+uv run kakuremino mask input.pdf --out masked.md --file-out masked.pdf   # マスク済みPDFも出す
 uv run kakuremino mask input.docx --out masked.md --file-out masked.docx   # 書式を保ったファイルも出す
 uv run kakuremino restore reply.md --session <セッションID> --out restored.md
 uv run kakuremino restore reply.xlsx --session <セッションID> --out restored.xlsx
@@ -63,7 +63,7 @@ uv run pytest
 - [x] フェーズ2：UI
 - [x] フェーズ3：PDF（テキスト抽出）
 - [x] フェーズ4：Word / Excel / PowerPoint
-- [ ] フェーズ5：マスク済みPDFの出力とOCR
+- [x] フェーズ5：マスク済みPDFの出力とOCR
 - [ ] フェーズ6：仕上げ
 
 ## 注意
@@ -71,9 +71,12 @@ uv run pytest
 マスク漏れはゼロにはなりません。クラウドAIに渡す前に、必ず人の目で確認してください。
 
 - PDF の読み順は、複雑なレイアウトでは崩れることがあります。
-- スキャンした PDF（文字が画像になっているページ）は、まだ読めません（OCR はフェーズ5で対応予定）。スキャンしたページかどうかの見分けも完全ではありません。
+- スキャンした PDF（文字が画像になっているページ）は OCR で読みますが、読みまちがいや読み落としがあります。スキャンしたページかどうかの見分けも完全ではありません。
+- マスク済みPDFでは、マスクした語の文字を消してトークンを書きこみます。使っている PDF ライブラリ（PyMuPDF）の不具合で、消した語のうしろの文字が少し前に詰まって見えることがあります。
+- スキャンしたページのマスク済みPDFは、OCR で見つけた語だけを白く塗った画像のページになります。OCR が読み落とした語は画像に残ります。塗る範囲は、元の語が残らないよう広めにとるので、となりの字まで塗ることがあります。
+- PDF の復元（AIの返事が PDF の場合）には対応していません。
 - 行の切れ目で、メールアドレスや電話番号などの語がつながったり分かれたりして、検出から漏れることがあります。
-- 図の中の文字や、PDF に添付されたファイルの中身は確かめていません。
+- 図の中の文字や、PDF に添付されたファイルの中身は確かめていません（マスク済みPDFでは、添付ファイルは消します）。
 - Office ファイルの、グラフ・埋め込みファイルの中の文字は確かめていません。
 - Word の変更履歴で削除した文字も置き換えますが、変更履歴をすべて承諾してから読みこむと確実です。
 - Strict Open XML 形式のファイルと、ほかの文書をはめこんだ Word ファイル（altChunk）、埋め込みファイル（OLE など）のあるファイルのマスク済みファイルは作れません。グラフのデータの埋め込み Excel は、マスク済みファイルから消します。

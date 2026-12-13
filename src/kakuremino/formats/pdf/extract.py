@@ -4,12 +4,14 @@
 スキャンページの判定を行い、ページ区切りを入れた Markdown にする。
 """
 
+import dataclasses
 import math
 import re
 import statistics
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from kakuremino import log
 from kakuremino.config import PdfConfig
@@ -20,12 +22,17 @@ from kakuremino.formats.pdf.backend import (
     Block,
     Line,
     Page,
+    PageRenderer,
     PdfBackend,
     PdfContent,
     PdfReadError,
     Table,
 )
+from kakuremino.formats.pdf.ocr import OCR_DPI, OcrChoice, OcrError, OcrLine, read_cached
 from kakuremino.normalize import nfkc
+
+if TYPE_CHECKING:
+    from kakuremino.formats.pdf.pymupdf_backend import PyMuPdfBackend
 
 # ページの上下このくらいの範囲を、ヘッダー・フッターの候補にする
 # PDF を読みこんだときにいつも出す注意。スキャンしたページの見分けや、行の切れ目での
@@ -313,7 +320,41 @@ def _unreadable(page: Page, items: list[_Item], threshold: int) -> bool:
     return _chars(items) < threshold and (page.drawings >= OUTLINE_DRAWINGS or page.image_ratio > 0)
 
 
-def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
+def unreadable(page: Page, config: PdfConfig) -> bool:
+    """文字が図形や画像になっていて、読み取れないおそれのあるページか。"""
+    return _unreadable(page, _page_items(page), config.scan_text_threshold)
+
+
+def scanned_pages(content: PdfContent, config: PdfConfig) -> list[int]:
+    """スキャンした画像のページ（0から数えた番号）。OCR したページはふくめない。"""
+    return [
+        i
+        for i, page in enumerate(content.pages)
+        if not page.ocr and _scanned(page, _page_items(page), config.scan_text_threshold)
+    ]
+
+
+def ocr_page(page: Page, lines: list[OcrLine]) -> Page:
+    """OCR の結果を、ページの文字にする。位置はピクセルからポイントにする。"""
+    scale = 72 / OCR_DPI
+    blocks: dict[int, list[Line]] = {}
+    for i, line in enumerate(lines):
+        if not line.text.strip():
+            continue
+        box = line.bbox
+        # 位置の分からない OCR（ビジョンモデル）の行は、読んだ順に上から並べる
+        bbox = (
+            (box[0] * scale, box[1] * scale, box[2] * scale, box[3] * scale)
+            if box
+            else (0.0, float(i), page.width, float(i + 1))
+        )
+        blocks.setdefault(line.block, []).append(Line(" ".join(line.text.split()), bbox))
+    return dataclasses.replace(
+        page, blocks=[Block(ls) for ls in blocks.values()], tables=[], ocr=True
+    )
+
+
+def to_document(content: PdfContent, config: PdfConfig, ocr_reason: str = "") -> ExtractedDoc:
     pages = [(page, _page_items(page)) for page in content.pages]
 
     # 複数のページで同じ位置に出る文字列は、ヘッダー・フッターとして1回だけ出す
@@ -336,6 +377,8 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
     bodies: list[str] = []
     scanned: list[int] = []
     unreadable: list[int] = []
+    ocr_read: list[int] = []
+    ocr_empty: list[int] = []
     threshold = config.scan_text_threshold
     for number, (page, items) in enumerate(pages, start=1):
         body: list[_Item] = []
@@ -348,7 +391,10 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
                     continue
             body.append(item)
         mark = page_mark(number)
-        if _scanned(page, items, threshold):
+        if page.ocr:
+            (ocr_read if _chars(items) else ocr_empty).append(number)
+            mark = f"<!-- page {number}: OCRで読み取った文字 -->"
+        elif _scanned(page, items, threshold):
             scanned.append(number)
             mark = f"<!-- page {number}: スキャンした画像のため、文字を読み取れません -->"
         elif _unreadable(page, items, threshold):
@@ -357,11 +403,21 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
 
     parts = [COMMON_HEADING, *common.values()] if common else []
     notices = [PDF_CAUTION]
+    if ocr_read:
+        listed = "、".join(map(str, ocr_read))
+        notices.append(
+            f"{listed}ページはスキャンした画像のため、OCRで読み取りました。OCRには読みまちがいや"
+            "読み落としがあります。元の資料と見くらべて、とくに入念に確かめてください。"
+        )
+    if ocr_empty:
+        listed = "、".join(map(str, ocr_empty))
+        notices.append(f"{listed}ページは、OCRしても文字を読み取れませんでした。")
     if scanned:
         listed = "、".join(map(str, scanned))
+        why = f"（{ocr_reason}）" if ocr_reason else ""
         notices.append(
             f"{listed}ページはスキャンした画像のようです。OCRが必要です。"
-            "OCRはまだ使えないため、このページの文字はさがす対象にも、クラウドAIにわたす"
+            f"OCRを使えないため{why}、このページの文字はさがす対象にも、クラウドAIにわたす"
             "テキストにも入りません。"
         )
     if unreadable:
@@ -392,23 +448,58 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
     )
 
 
-def _default_backend() -> PdfBackend:
+def _default_backend() -> "PyMuPdfBackend":
     from kakuremino.formats.pdf.pymupdf_backend import PyMuPdfBackend
 
     return PyMuPdfBackend()
 
 
-def extract_bytes(
-    data: bytes, config: PdfConfig, backend: PdfBackend | None = None
-) -> ExtractedDoc:
+def read_content(
+    data: bytes,
+    config: PdfConfig,
+    backend: PdfBackend | None = None,
+    ocr: OcrChoice | None = None,
+    renderer: PageRenderer | None = None,
+) -> tuple[PdfContent, str]:
+    """PDF を読み、スキャンしたページを OCR する。（内容, OCR を使えなかった理由）を返す。
+
+    ocr が None なら OCR しない。renderer を省くと、既定のバックエンドで画像にする。
+    """
+    default = _default_backend() if backend is None else None
+    source: PdfBackend = backend or default  # type: ignore[assignment]
+    painter: PageRenderer | None = renderer or default
     try:
-        content = (backend or _default_backend()).read(data)
+        content = source.read(data)
     except PdfReadError as e:
         raise FormatError(str(e)) from e
     if not content.pages:
         raise FormatError("PDFにページがありません")
+    scanned = scanned_pages(content, config) if ocr is not None else []
+    if not scanned:
+        return content, ""
+    if ocr is None or ocr.engine is None or painter is None:
+        return content, ocr.reason if ocr else ""
+    pages = list(content.pages)
+    reason = ""
+    for i in scanned:
+        try:
+            png = painter.render(data, i, OCR_DPI)
+            pages[i] = ocr_page(pages[i], read_cached(ocr.engine, png))
+        except (OcrError, PdfReadError) as e:
+            reason = str(e)
+    return dataclasses.replace(content, pages=pages), reason
+
+
+def extract_bytes(
+    data: bytes,
+    config: PdfConfig,
+    backend: PdfBackend | None = None,
+    ocr: OcrChoice | None = None,
+    renderer: PageRenderer | None = None,
+) -> ExtractedDoc:
+    content, reason = read_content(data, config, backend, ocr, renderer)
     try:
-        return to_document(content, config)
+        return to_document(content, config, reason)
     except Exception as e:
         # 座標がおかしいなど、開けても中身が壊れていることがある
         raise FormatError(BROKEN) from e

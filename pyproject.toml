@@ -62,7 +62,10 @@ dev = [
 [[tool.mypy.overrides]]
 module = [
     "kakuremino.formats.pdf.pymupdf_backend",
+    "kakuremino.formats.pdf.redact",
+    "kakuremino.formats.pdf.sanitize",
     "tests.fixtures.make_fixtures",
     "tests.test_pdf_extract",
+    "tests.test_pdf_redact",
 ]
 disallow_untyped_calls = false

@@ -16,8 +16,19 @@ from kakuremino.detect import detect_all
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.doctor import Status, run_checks
 from kakuremino.files import DecodeError, decode_text, write_private
-from kakuremino.formats import OFFICE_SUFFIXES, SUFFIXES, TEXT_SUFFIXES, is_office, read_document
+from kakuremino.formats import (
+    FILE_SUFFIXES,
+    OFFICE_SUFFIXES,
+    PDF_SUFFIXES,
+    SUFFIXES,
+    TEXT_SUFFIXES,
+    can_mask_file,
+    is_office,
+    mask_file,
+    read_document,
+)
 from kakuremino.formats.base import ExtractedDoc, FormatError
+from kakuremino.formats.pdf.ocr import OcrChoice, choose
 from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS
 from kakuremino.normalize import word_key
@@ -80,11 +91,18 @@ def _read_text(path: Path) -> str:
         _fail(f"ファイルを読めません: {path.name}（{e}）", 2)
 
 
-def _read_document(path: Path, data: bytes, cfg: Config) -> ExtractedDoc:
+def _ocr(path: Path, cfg: Config) -> OcrChoice | None:
+    """PDF のスキャンしたページに使う OCR。PDF でなければ None。"""
+    return choose(cfg) if path.suffix.lower() in PDF_SUFFIXES else None
+
+
+def _read_document(
+    path: Path, data: bytes, cfg: Config, ocr: OcrChoice | None = None
+) -> ExtractedDoc:
     if path.suffix.lower() not in SUFFIXES:
         _fail(f"読めるのは {', '.join(sorted(SUFFIXES))} だけです: {path.name}", 2)
     try:
-        return read_document(path.name, data, cfg.pdf)
+        return read_document(path.name, data, cfg.pdf, ocr)
     except FormatError as e:
         _fail(f"ファイルを読めません: {path.name}（{e}）", 2)
 
@@ -169,7 +187,11 @@ def mask(
     out: Annotated[Path, typer.Option(help="マスク済みテキストの出力先")],
     file_out: Annotated[
         Path | None,
-        typer.Option(help="マスク済みファイル（.docx / .xlsx / .pptx。入力と同じ形式）の出力先"),
+        typer.Option(
+            "--file-out",
+            "--pdf-out",
+            help="マスク済みファイル（.pdf / .docx / .xlsx / .pptx。入力と同じ形式）の出力先",
+        ),
     ] = None,
     dump_detections: Annotated[
         Path | None, typer.Option(help="検出結果（JSON）の出力先。原文の語句を含む")
@@ -193,14 +215,16 @@ def mask(
         except ValidationError:
             _fail("--numbers は token / scale / magnitude / keep のどれかです", 2)
     if file_out and (
-        not is_office(input_file.name) or file_out.suffix.lower() != input_file.suffix.lower()
+        not can_mask_file(input_file.name) or file_out.suffix.lower() != input_file.suffix.lower()
     ):
-        _fail("--file-out は、.docx / .xlsx / .pptx の資料と同じ形式で指定してください", 2)
+        listed = " / ".join(sorted(FILE_SUFFIXES))
+        _fail(f"--file-out は、{listed} の資料と同じ形式で指定してください", 2)
     paths = [p.resolve() for p in (input_file, out, dump_detections, file_out) if p]
     if len(set(paths)) < len(paths):
         _fail("出力先がほかのファイルと同じです", 2)
     data = _read_bytes(input_file)
-    doc = _read_document(input_file, data, cfg)
+    ocr = _ocr(input_file, cfg)
+    doc = _read_document(input_file, data, cfg, ocr)
     text = doc.text
     for notice in doc.notices:
         typer.secho(f"注意: {notice}", fg=typer.colors.YELLOW, err=True)
@@ -259,10 +283,8 @@ def mask(
         _fail(f"もれチェックに失敗しました。元の語が本文に残っています: {tokens}")
     masked_file = None
     if file_out:
-        from kakuremino.formats import office
-
         try:
-            masked_file = office.mask_bytes(input_file.name, data, masked.mappings)
+            masked_file = mask_file(input_file.name, data, masked.mappings, cfg.pdf, ocr)
         except FormatError as e:
             _fail(f"マスク済みファイルを作れませんでした: {e}")
         for notice in masked_file.notices:

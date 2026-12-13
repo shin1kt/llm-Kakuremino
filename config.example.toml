@@ -24,6 +24,7 @@ add_instruction_header = true
 
 [pdf]
 scan_text_threshold = 20
+ocr = true               # スキャンしたページを OCR する
 ocr_engine = "tesseract" # tesseract | ollama_vision
 ocr_vision_model = "qwen2.5vl:7b"
 min_font_size = 4

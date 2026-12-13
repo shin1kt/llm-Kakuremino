@@ -7,7 +7,7 @@ import streamlit as st
 from pydantic import ValidationError
 
 from kakuremino.config import Config
-from kakuremino.formats.office import MaskedFile
+from kakuremino.formats.base import MaskedFile
 from kakuremino.mask.masker import MaskResult
 from kakuremino.models import EntityType, Session, Span
 from kakuremino.restore.report import RestoreReport

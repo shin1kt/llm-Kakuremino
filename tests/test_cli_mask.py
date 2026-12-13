@@ -280,3 +280,23 @@ def test_interrupted_review_leaves_no_file(
     monkeypatch.setattr("typer.confirm", confirm)
     assert mask(work).exit_code != 0
     assert not (work / "out.md.detections.json").exists()
+
+
+@pytest.mark.parametrize("option", ["--file-out", "--pdf-out"])
+def test_mask_pdf_writes_masked_pdf(work: Path, option: str) -> None:
+    (work / "in.pdf").write_bytes(make_fixtures.to_redact())
+    words = f"{make_fixtures.REDACT_NAME},PERSON\n{make_fixtures.REDACT_ORG},ORG\n"
+    result = _mask_office(work, "in.pdf", option, str(work / "masked.pdf"), words=words)
+    assert result.exit_code == 0, result.output
+    from kakuremino.config import PdfConfig
+    from kakuremino.formats.pdf.extract import extract_bytes
+
+    text = extract_bytes((work / "masked.pdf").read_bytes(), PdfConfig()).text
+    assert make_fixtures.REDACT_NAME not in text and make_fixtures.REDACT_ORG not in text
+    assert "[PERSON_001]" in text
+
+
+def test_pdf_file_out_must_be_pdf(work: Path) -> None:
+    (work / "in.pdf").write_bytes(make_fixtures.to_redact())
+    result = _mask_office(work, "in.pdf", "--file-out", str(work / "o.docx"))
+    assert result.exit_code == 2

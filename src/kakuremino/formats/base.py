@@ -17,6 +17,38 @@ class FormatError(Exception):
 
 
 @dataclass(frozen=True)
+class MaskedFile:
+    """マスク済みファイル（入力と同じ形式）。"""
+
+    data: bytes
+    # 書き出したときの注意（数値のセルを文字列にしたなど）。原文は含めない
+    notices: list[str]
+
+
+class LeakError(FormatError):
+    """マスクしたファイルに、元の語が残っている。"""
+
+    def __init__(
+        self,
+        tokens: list[str],
+        parts: list[str] | None = None,
+        hint: str = "語が段落やセルをまたいでいるおそれがあります。",
+    ) -> None:
+        self.tokens = tokens
+        self.parts = parts or []
+        more = " など" if len(self.parts) > 3 else ""
+        where = (
+            f"置き換えられない場所（{'、'.join(self.parts[:3])}{more}）に残っています。"
+            if self.parts
+            else hint
+        )
+        super().__init__(
+            f"マスクしたファイルに、{len(tokens)}種類の元の語が残っています"
+            f"（{'、'.join(tokens)}）。{where}ファイルは作りませんでした。"
+        )
+
+
+@dataclass(frozen=True)
 class ExtractedDoc:
     body: str
     # 本文以外の情報。「作成者: 山田太郎」のような1項目ずつ

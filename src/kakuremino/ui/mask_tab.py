@@ -7,8 +7,9 @@ from kakuremino.config import Config
 from kakuremino.detect import detect_all, find_everywhere
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.files import DecodeError
-from kakuremino.formats import SUFFIXES, is_office, office, read_document
+from kakuremino.formats import SUFFIXES, can_mask_file, mask_file, read_document
 from kakuremino.formats.base import EXTRAS_HEADING, ExtractedDoc, FormatError
+from kakuremino.formats.pdf.ocr import choose as choose_ocr
 from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS, EntityType, MappingEntry, Source
 from kakuremino.normalize import word_key, word_pattern
@@ -57,15 +58,21 @@ def _load_upload(config: Config) -> None:
     st.session_state.input_bytes = None
     if upload is None:
         return
+    pdf = upload.name.lower().endswith(".pdf")
     try:
-        doc = read_document(upload.name, upload.getvalue(), config.pdf)
+        with st.spinner(
+            "読み取っています…（スキャンしたページは OCR します）" if pdf else "読み取っています…"
+        ):
+            doc = read_document(
+                upload.name, upload.getvalue(), config.pdf, choose_ocr(config) if pdf else None
+            )
     except FormatError as e:
         st.session_state.upload_error = str(e)
         return
     st.session_state.input_text = doc.text
     st.session_state.input_file = upload.name
     st.session_state.input_doc = doc
-    if is_office(upload.name):
+    if can_mask_file(upload.name):
         st.session_state.input_bytes = upload.getvalue()
 
 
@@ -83,8 +90,8 @@ def _loaded_doc(text: str) -> ExtractedDoc | None:
     return doc if lines and len(lines & now) * 2 >= len(lines) else None
 
 
-def _office_file(text: str) -> bytes | None:
-    """読みこんだ Office ファイル。読んだあとで文章を書きかえていたら None。
+def _source_file(text: str) -> bytes | None:
+    """読みこんだファイル（PDF・Office）。読んだあとで文章を書きかえていたら None。
 
     書きかえた文章で検出すると、消した段落などが検出されないまま、元のファイルに残るため。
     """
@@ -125,7 +132,7 @@ def _render_input(config: Config) -> None:
         if doc := _loaded_doc(text):
             for notice in doc.notices:
                 st.warning(notice, icon="⚠️")
-            if st.session_state.get("input_bytes") and _office_file(text) is None:
+            if st.session_state.get("input_bytes") and _source_file(text) is None:
                 st.caption(
                     "文章を書きかえたので、マスク済みファイルは作りません（テキストだけをマスクします）。"
                 )
@@ -152,7 +159,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
     same = old.text == text
     manual = [s for s in old.spans if same and s.source is Source.MANUAL]
     doc = _loaded_doc(text)
-    data = _office_file(text)
+    data = _source_file(text)
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,
@@ -162,7 +169,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
         warnings=detection.warnings,
         notices=doc.notices if doc else [],
         extras_start=_extras_start(text),
-        file_data=data if is_office(file_name) else None,
+        file_data=data if can_mask_file(file_name) else None,
         file_skipped=bool(st.session_state.get("input_bytes")) and data is None,
     )
     st.rerun()
@@ -236,7 +243,7 @@ def _render_review(config: Config) -> None:
             result = mask_text(ms.text, reviewed.spans, config.mask)
             names = [ms.file_name] if ms.file_name else []
             ms.result = result
-            _mask_file(ms, result.mappings)
+            _mask_file(ms, result.mappings, config)
             ms.session = workflow.make_session(result, config, names)
             ms.saved = False
             state.sessions()[ms.session.session_id] = ms.session
@@ -246,12 +253,20 @@ def _render_review(config: Config) -> None:
         _candidate_list(reviewed)
 
 
-def _mask_file(ms: state.MaskState, mappings: list[MappingEntry]) -> None:
+def _mask_file(ms: state.MaskState, mappings: list[MappingEntry], config: Config) -> None:
     ms.masked_file, ms.file_error = None, ""
     if ms.file_data is None:
         return
+    pdf = ms.file_name.lower().endswith(".pdf")
     try:
-        ms.masked_file = office.mask_bytes(ms.file_name, ms.file_data, mappings)
+        with st.spinner("マスク済みファイルを作っています…"):
+            ms.masked_file = mask_file(
+                ms.file_name,
+                ms.file_data,
+                mappings,
+                config.pdf,
+                choose_ocr(config) if pdf else None,
+            )
     except FormatError as e:
         ms.file_error = str(e)
 
@@ -369,18 +384,24 @@ def _file_download(ms: state.MaskState) -> None:
         st.error(ms.file_error, icon="🚨")
         return
     assert ms.masked_file is not None
-    st.caption(
-        "元のファイルの書式のまま、マスクした語をトークンに置きかえました。"
-        "作成者・会社などのプロパティは消してあります。"
-    )
+    suffix = ms.file_name.rpartition(".")[2].lower()
+    if suffix == "pdf":
+        st.caption(
+            "マスクした語の文字を消して、トークンを書きこみました。"
+            "メタデータ・注釈・しおり・添付ファイル・フォームは消してあります。"
+        )
+    else:
+        st.caption(
+            "元のファイルの書式のまま、マスクした語をトークンに置きかえました。"
+            "作成者・会社などのプロパティは消してあります。"
+        )
     for notice in ms.masked_file.notices:
         st.warning(notice, icon="⚠️")
-    suffix = ms.file_name.rpartition(".")[2]
     st.download_button(
         f"マスク済みファイル（.{suffix}）でもらう",
         ms.masked_file.data,
         file_name=f"masked.{suffix}",
-        mime="application/octet-stream",
+        mime="application/pdf" if suffix == "pdf" else "application/octet-stream",
         on_click="ignore",
     )
 

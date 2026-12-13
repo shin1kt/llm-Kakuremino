@@ -216,13 +216,21 @@ def _extras(doc: pymupdf.Document) -> list[Extra]:
 
 
 # PyMuPDF は、別々の文書でも複数のスレッドから同時に使えない（画面は利用者ごとにスレッドが分かれる）
-_LOCK = threading.Lock()
+LOCK = threading.Lock()
 
 
 class PyMuPdfBackend:
     def read(self, data: bytes) -> PdfContent:
-        with _LOCK:
+        with LOCK:
             return self._open_and_read(data)
+
+    def render(self, data: bytes, index: int, dpi: int) -> bytes:
+        with LOCK:
+            try:
+                with pymupdf.open(stream=data, filetype="pdf") as doc:
+                    return bytes(doc[index].get_pixmap(dpi=dpi).tobytes("png"))
+            except Exception as e:
+                raise PdfReadError(BROKEN) from e
 
     def _open_and_read(self, data: bytes) -> PdfContent:
         try:
