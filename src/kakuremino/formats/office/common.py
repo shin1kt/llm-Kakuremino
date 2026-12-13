@@ -16,6 +16,9 @@ DC = "http://purl.org/dc/elements/1.1/"
 EP = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
 VT = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+VML = "urn:schemas-microsoft-com:vml"
+VML_OFFICE = "urn:schemas-microsoft-com:office:office"
 
 CORE_LABELS = {
     f"{{{DC}}}title": "タイトル",
@@ -33,6 +36,14 @@ PEOPLE = (f"{{{DC}}}creator", f"{{{CP}}}lastModifiedBy", f"{{{EP}}}Company", f"{
 
 EMBEDDED = (
     "グラフ・埋め込みファイル（ほかのファイルを貼りつけたもの）の中の文字は確かめていません。"
+)
+EMBEDDED_OBJECT = (
+    "埋め込みファイル（ほかのファイルを貼りつけたもの）があります。その中の文字は置き換えられない"
+    "ため、マスク済みファイルは作れません。埋め込みを消すか、図に変えてから読みこんでください。"
+)
+CHART_DATA = (
+    "グラフのデータ（埋め込みの Excel）{n}件を消しました。元の値が入っているためです。"
+    "グラフは表示されますが、データの編集はできません。"
 )
 
 
@@ -139,6 +150,16 @@ def read_shape_names(pkg: Package, content: Content) -> None:
             if not isinstance(el.tag, str):
                 continue
             local = etree.QName(el).localname
+            # VML の図形（透かし・ワードアート）の文字と代替テキスト
+            for attr, label in (
+                ("string", "透かし・ワードアートの文字"),
+                ("alt", "代替テキスト"),
+                (q(VML_OFFICE, "title"), "代替テキスト"),
+            ):
+                vml = el.tag.startswith(f"{{{VML}}}")
+                if (vml or attr == q(VML_OFFICE, "title")) and el.get(attr):
+                    content.pieces.append(text_piece(el, attr))
+                    content.extra(label, el.get(attr, ""))
             if local in ("hlinkClick", "hlinkHover") and el.get("tooltip"):
                 content.pieces.append(text_piece(el, "tooltip"))
                 content.extra("リンクのヒント", el.get("tooltip", ""))
@@ -171,9 +192,39 @@ def read_diagrams(pkg: Package, content: Content) -> None:
     content.section("図（SmartArt）の文字", lines)
 
 
+def _chart_data(pkg: Package) -> list[tuple[str, str, str]]:
+    """グラフのデータの埋め込み Excel（グラフの部品, 関係の ID, 埋め込みの部品）。"""
+    found = []
+    for name in pkg.names:
+        if "/charts/" in name and name.endswith(".xml") and "/_rels/" not in name:
+            for rid, (typ, target, external) in pkg.rels(name).items():
+                if typ.endswith("/package") and not external and pkg.has(target):
+                    found.append((name, rid, target))
+    return found
+
+
 def check_embedded(pkg: Package, content: Content) -> None:
     if any("/charts/" in n or "/embeddings/" in n for n in pkg.names):
         content.notices.append(EMBEDDED)
+    # グラフのデータ以外の埋め込みファイルは、中の文字を置き換えられないので、ファイルを作らない
+    chart_data = {target for _, _, target in _chart_data(pkg)}
+    if any("/embeddings/" in n and n not in chart_data for n in pkg.names):
+        content.notices.append(EMBEDDED_OBJECT)
+        content.cannot_mask = EMBEDDED_OBJECT
+
+
+def drop_chart_data(pkg: Package) -> list[str]:
+    """グラフのデータの埋め込み Excel を消す。グラフはキャッシュの値で表示される。"""
+    found = _chart_data(pkg)
+    for chart, rid, target in found:
+        drop_part(pkg, target)
+        drop_relationship(pkg, chart, rid)
+        root = pkg.xml(chart)
+        for el in list(root.iter(q(CHART, "externalData"))):
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
+    return [CHART_DATA.format(n=len(found))] if found else []
 
 
 def clear_people(pkg: Package) -> None:

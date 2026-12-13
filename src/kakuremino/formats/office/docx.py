@@ -16,6 +16,14 @@ _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 P, T, TBL, TR, TC = (q(W, n) for n in ("p", "t", "tbl", "tr", "tc"))
 _SEPARATORS = {q(W, "tab"): "\t", q(W, "br"): "\n", q(W, "cr"): "\n"}
 _AUTHORS = (q(W, "author"), q(W15, "author"))
+# 属性に入る文字（コンテンツコントロールの選択肢、古い形式のフォームの選択肢・初期値・説明）
+_FORM_TEXT = {
+    q(W, "listItem"): (q(W, "displayText"), q(W, "value")),
+    q(W, "listEntry"): (q(W, "val"),),
+    q(W, "default"): (q(W, "val"),),
+    q(W, "helpText"): (q(W, "val"),),
+    q(W, "statusText"): (q(W, "val"),),
+}
 _PARTS = {
     "header": "ヘッダー・フッター",
     "footer": "ヘッダー・フッター",
@@ -204,6 +212,10 @@ def read(pkg: Package) -> Content:
                 content.pieces.append(text_piece(link, q(W, "tooltip")))
                 content.extra("リンクのヒント", link.get(q(W, "tooltip"), ""))
         for el in root.iter():
+            for attr in _FORM_TEXT.get(el.tag, ()):
+                if el.get(attr):
+                    content.extra("入力欄・選択肢の文字", el.get(attr) or "")
+                    content.pieces.append(text_piece(el, attr))
             for attr in _AUTHORS:
                 if el.get(attr) is not None:
                     content.extra("作成者（コメント・変更履歴）", el.get(attr) or "")

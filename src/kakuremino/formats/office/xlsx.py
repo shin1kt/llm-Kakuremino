@@ -71,6 +71,10 @@ class Book:
     old_names: list[str] = field(default_factory=list)
     # 数値・日付のセル（セル, 値の部分, 種類 "n" か "d"）
     cells: list[tuple[etree._Element, Piece, str]] = field(default_factory=list)
+    # セル内の文字列（セル, 値の部分, 書きかえる前の文字）。復元で数値・日付にもどすため
+    inline: list[tuple[etree._Element, Piece, str]] = field(default_factory=list)
+    # ピボットテーブルのキャッシュの数値・日付の項目
+    pivot_items: list[tuple[etree._Element, Piece]] = field(default_factory=list)
     # テーブルの列（テーブルの名前と表示名, 列の要素, 書きかえる前の列名）
     columns: list[tuple[tuple[str, ...], etree._Element, str]] = field(default_factory=list)
 
@@ -150,6 +154,7 @@ def _read_sheet(
         elif kind == "inlineStr" and inline is not None:
             piece = _string_piece(inline)
             content.pieces.append(piece)
+            book.inline.append((c, piece, piece.text))
             value = piece.text
         elif kind in ("n", "str", "d") and v is not None:
             value = v.text or ""
@@ -176,6 +181,10 @@ def _read_sheet(
             if validation.get(attr):
                 content.pieces.append(text_piece(validation, attr))
                 content.extra("入力規則のメッセージ", validation.get(attr, ""))
+    for rule in root.iter(q(S, "cfRule"), q(X14, "cfRule")):
+        if rule.get("text"):
+            content.pieces.append(text_piece(rule, "text"))
+            content.extra("条件付き書式の文字", rule.get("text", ""))
     for link in root.iter(q(S, "hyperlink")):
         for attr, label in (("display", "リンクの表示"), ("tooltip", "リンクのヒント")):
             if link.get(attr):
@@ -262,6 +271,12 @@ def _read_other(pkg: Package, content: Content, book: Book) -> None:
     for name in pkg.xml_parts("xl/pivotCache/"):
         for el in pkg.xml(name).iter(q(S, "s")):
             content.pieces.append(text_piece(el, "v"))
+        for el in pkg.xml(name).iter(q(S, "n"), q(S, "d")):
+            parent = el.getparent()
+            if parent is not None and parent.tag == q(S, "sharedItems"):
+                piece = text_piece(el, "v")
+                content.pieces.append(piece)
+                book.pivot_items.append((el, piece))
         for el in pkg.xml(name).iter(q(S, "cacheField")):
             content.pieces.append(text_piece(el, "name"))
 
@@ -406,6 +421,8 @@ def after_edit(pkg: Package, content: Content, book: Book, masking: bool) -> lis
         etree.SubElement(inline, q(S, "t")).text = value
     if converted and masking:
         notices.append(NUMBER_TO_TEXT.format(n=converted))
+    if not masking:
+        _restore_numbers(book)
     if masking:
         notices += _check_limits(pkg, book)
     # 数式の結果（キャッシュ）は、元の文字（マスクのとき）やトークン（復元のとき）の写しなので
@@ -414,6 +431,34 @@ def after_edit(pkg: Package, content: Content, book: Book, masking: bool) -> lis
     if masking:
         _drop_copies(pkg, book)
     return notices
+
+
+_CANONICAL_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[Ee][+-]?\d+)?")
+_ISO_DATE = re.compile(r"\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z?)?")
+
+
+def _restore_numbers(book: Book) -> None:
+    """マスクで文字列にした数値・日付のセルを、復元したら数値・日付のセルにもどす。
+
+    トークンだけが入っていたセルで、もどした文字が Excel の書く数値・日付の形のものに限る
+    （「0312…」のような、先頭が 0 の番号は文字列のままにする）。"""
+    for cell, piece, before in book.inline:
+        inline = cell.find(q(S, "is"))
+        if inline is None or not piece_changed(piece):
+            continue
+        if not FUZZY_TOKEN.fullmatch(before.strip()):
+            continue
+        value = piece.text.strip()
+        if _CANONICAL_NUMBER.fullmatch(value):
+            cell.attrib.pop("t", "")
+        elif _ISO_DATE.fullmatch(value):
+            cell.set("t", "d")
+        else:
+            continue
+        v = etree.Element(q(S, "v"))
+        v.text = value
+        inline.addprevious(v)
+        cell.remove(inline)
 
 
 def _check_limits(pkg: Package, book: Book) -> list[str]:
@@ -484,6 +529,17 @@ def _drop_copies(pkg: Package, book: Book) -> None:
         for items in definition.iter(q(S, "sharedItems")):
             for attr in ("minValue", "maxValue", "minDate", "maxDate"):
                 items.attrib.pop(attr, "")
+    # 数値・日付の項目をトークンにしたものは、文字列の項目にする（順番は変えない。
+    # ピボットテーブルは項目を番号で指すため）
+    for el, piece in book.pivot_items:
+        if piece_changed(piece) and _number(piece.text) is None:
+            el.tag = q(S, "s")
+            shared = el.getparent()
+            if shared is not None:
+                for attr in ("containsSemiMixedTypes", "containsString", "containsNonDate"):
+                    shared.attrib.pop(attr, "")
+                if any(c.tag in (q(S, "n"), q(S, "d")) for c in shared):
+                    shared.set("containsMixedTypes", "1")
     # 定義から参照されていない records が残っていれば、それも消す
     for name in pkg.xml_parts("xl/pivotCache/pivotCacheRecords"):
         drop_part(pkg, name)

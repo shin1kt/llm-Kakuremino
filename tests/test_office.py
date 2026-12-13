@@ -986,3 +986,116 @@ def test_too_long_lists_are_refused() -> None:
     )
     with pytest.raises(FormatError, match="文字数の上限"):
         mask_bytes("a.xlsx", data, names)
+
+
+# --- 6周目のレビューの指摘
+
+
+def test_office_boilerplate_is_not_a_leak() -> None:
+    words = [
+        MappingEntry(token=f"[ORG_{i:03}]", original=w, type=T.ORG)
+        for i, w in enumerate(("Microsoft", "Office", "Calibri"), start=100)
+    ]
+    data = fx.docx_paragraphs("Microsoft と Office と Calibri")
+    raw = _all_xml(mask_bytes("a.docx", data, words).data)
+    assert "[ORG_100] と [ORG_101] と [ORG_102]" in raw
+
+
+def test_conditional_format_text_is_masked() -> None:
+    rule = (
+        '<conditionalFormatting sqref="A1"><cfRule type="containsText" priority="1" '
+        f'operator="containsText" text="{fx.PERSON}">'
+        f'<formula>NOT(ISERROR(SEARCH("{fx.PERSON}",A1)))'
+        "</formula></cfRule></conditionalFormatting>"
+    )
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml", lambda x: x.replace("<pageMargins", rule + "<pageMargins", 1)
+    )
+    raw = _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data)
+    assert fx.PERSON not in raw
+    assert 'text="[PERSON_001]"' in raw
+
+
+def test_pivot_numbers_are_masked() -> None:
+    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    definition = (
+        f'<pivotCacheDefinition {ns}><cacheFields count="1"><cacheField name="金額">'
+        f'<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1">'
+        f'<n v="{fx.AMOUNT}"/><n v="7"/></sharedItems></cacheField></cacheFields>'
+        "</pivotCacheDefinition>"
+    )
+    data = _add_part(fx.xlsx_file(), "xl/pivotCache/pivotCacheDefinition1.xml", definition)
+    masked = zipfile.ZipFile(io.BytesIO(mask_bytes("a.xlsx", data, MAPPINGS).data))
+    xml = masked.read("xl/pivotCache/pivotCacheDefinition1.xml").decode()
+    assert fx.AMOUNT not in xml
+    assert '<s v="[AMOUNT_001]"/><n v="7"/>' in xml
+    assert 'containsMixedTypes="1"' in xml
+
+
+def test_ids_and_phone_numbers_in_unread_parts_are_leaks() -> None:
+    code = [MappingEntry(token="[ID_001]", original="A0012345", type=T.ORG)]
+    data = _add_part(fx.docx_file(), "word/unknown.xml", "<x><y>A0012345</y></x>")
+    with pytest.raises(LeakError):
+        mask_bytes("a.docx", data, code)
+    data = _add_part(fx.docx_file(), "word/unknown.xml", f"<x><y>{fx.PHONE}</y></x>")
+    with pytest.raises(LeakError):
+        mask_bytes("a.docx", data, MAPPINGS)
+
+
+def test_embedded_objects_are_refused() -> None:
+    data = _add_part(fx.docx_file(), "word/embeddings/oleObject1.bin", "x")
+    with pytest.raises(FormatError, match="埋め込みファイル"):
+        mask_bytes("a.docx", data, MAPPINGS)
+
+
+def test_chart_data_is_removed() -> None:
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    prs = Presentation(io.BytesIO(fx.pptx_file()))
+    chart_data = CategoryChartData()  # type: ignore[no-untyped-call]
+    chart_data.categories = ["春", "夏"]
+    chart_data.add_series("件数", (1, 2))  # type: ignore[no-untyped-call]
+    slide = prs.slides[0]
+    slide.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(4), Inches(3), chart_data
+    )
+    buf = io.BytesIO()
+    prs.save(buf)
+    masked = mask_bytes("a.pptx", buf.getvalue(), MAPPINGS)
+    assert any("グラフのデータ" in n for n in masked.notices)
+    z = zipfile.ZipFile(io.BytesIO(masked.data))
+    assert not [n for n in z.namelist() if "/embeddings/" in n]
+    raw = _all_xml(masked.data)
+    assert "externalData" not in raw and "relationships/package" not in raw
+    Presentation(io.BytesIO(masked.data))
+
+
+def test_watermarks_and_form_fields_are_masked() -> None:
+    v = 'xmlns:v="urn:schemas-microsoft-com:vml"'
+    mark = (
+        f'<w:p><w:r><w:pict><v:shape {v} alt="秘密 {fx.NOTE}">'
+        f'<v:textpath string="社外秘 {fx.AUTHOR}"/></v:shape></w:pict></w:r></w:p>'
+        "<w:sdt><w:sdtPr><w:dropDownList>"
+        f'<w:listItem w:displayText="{fx.REVIEWER}" w:value="{fx.REVIEWER}"/>'
+        "</w:dropDownList></w:sdtPr><w:sdtContent><w:p><w:r><w:t>a</w:t></w:r></w:p>"
+        "</w:sdtContent></w:sdt>"
+    )
+    data = _docx_with(mark)
+    text = extract_bytes("a.docx", data).text
+    for word in (fx.NOTE, fx.AUTHOR, fx.REVIEWER):
+        assert word in text
+    raw = _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+    for word in (fx.NOTE, fx.AUTHOR, fx.REVIEWER):
+        assert word not in raw
+
+
+def test_restored_numbers_are_numbers_again() -> None:
+    masked = mask_bytes("a.xlsx", fx.xlsx_file(), MAPPINGS).data
+    restored, _ = restore_bytes("m.xlsx", masked, MAPPINGS)
+    values = [
+        c.value for ws in load_workbook(io.BytesIO(restored)) for row in ws.iter_rows() for c in row
+    ]
+    assert int(fx.AMOUNT) in values
+    assert fx.AMOUNT not in values
