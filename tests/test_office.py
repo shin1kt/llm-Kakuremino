@@ -1184,3 +1184,17 @@ def test_long_text_numbers_stay_text_after_restore() -> None:
     cell = re.search(r'<c r="A9"[^>]*>.*?</c>', raw)
     assert cell is not None
     assert 't="inlineStr"' in cell[0] and "4111111111111111</t>" in cell[0]
+
+
+def test_too_long_headers_are_refused() -> None:
+    names = [
+        MappingEntry(token=f"[PERSON_{i:03}]", original=f"名前{chr(0x4E00 + i)}", type=T.PERSON)
+        for i in range(100, 130)
+    ]
+    header = "&amp;C" + "、".join(m.original for m in names)  # 約120文字 → トークンで約390文字
+    data = _xlsx_with(
+        "xl/worksheets/sheet1.xml",
+        lambda x: re.sub(r"<oddHeader>.*?</oddHeader>", f"<oddHeader>{header}</oddHeader>", x),
+    )
+    with pytest.raises(FormatError, match="ヘッダー・フッター"):
+        mask_bytes("a.xlsx", data, names)
