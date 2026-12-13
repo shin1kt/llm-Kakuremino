@@ -70,7 +70,7 @@ def _broken_as_format_error() -> Iterator[None]:
         raise FormatError(BROKEN) from e
 
 
-def _open(name: str, data: bytes) -> _Opened:
+def _open(name: str, data: bytes, refs: bool = True) -> _Opened:
     suffix = Path(name).suffix.lower()
     if suffix not in SUFFIXES:
         raise FormatError(f"読めるのは {', '.join(sorted(SUFFIXES))} だけです")
@@ -81,7 +81,7 @@ def _open(name: str, data: bytes) -> _Opened:
             return _Opened(suffix, pkg, docx.read(pkg))
         if suffix == ".pptx":
             return _Opened(suffix, pkg, pptx.read(pkg))
-        content, book = xlsx.read(pkg)
+        content, book = xlsx.read(pkg, refs)
         return _Opened(suffix, pkg, content, book)
 
 
@@ -134,8 +134,9 @@ def mask_bytes(name: str, data: bytes, mappings: list[MappingEntry]) -> MaskedFi
             pptx.after_mask(opened.pkg)
         out = opened.pkg.save()
 
-    # 書き出したファイルを読みなおして、元の語が残っていないか確かめる（§9.3）
-    check = extract_bytes(name, out)
+    # 書き出したファイルを読みなおして、元の語が残っていないか確かめる（§9.3）。
+    # Excel のセル番地（A12 など）の数字はマスクした数値に当たるので、番地なしで読む
+    check = _document(_open(name, out, refs=False))
     if leaks := find_leaks(check.text, mappings):
         raise LeakError([m.token for m in leaks])
     # 読み取っていない場所も含めて、ファイルの中のすべての文字を調べる

@@ -121,6 +121,32 @@ def _join(lines: list[str]) -> str:
     return "\n\n".join(ln for ln in lines if ln.strip())
 
 
+def _field_codes(root: etree._Element) -> list[Piece]:
+    """フィールドのコード。Word は1つのコードを複数の run に分けて書くことがあるので、
+    フィールドの始まり（begin）から区切り（separate）までのコードを1つにまとめる。"""
+    pieces: list[Piece] = []
+    stack: list[list[Slot]] = []
+    for el in root.iter(q(W, "fldChar"), q(W, "instrText")):
+        if el.tag == q(W, "instrText"):
+            if stack:
+                stack[-1].append(Slot(el))
+            else:
+                pieces.append(text_piece(el))
+            continue
+        kind = el.get(q(W, "fldCharType"))
+        if kind == "begin":
+            stack.append([])
+        elif kind in ("separate", "end") and stack:
+            slots = stack[-1]
+            if slots:
+                pieces.append(Piece(list(slots)))
+                slots.clear()
+            if kind == "end":
+                stack.pop()
+    pieces += [Piece(slots) for slots in stack if slots]
+    return pieces
+
+
 def read(pkg: Package) -> Content:
     content = Content()
     main = next(
@@ -160,7 +186,7 @@ def read(pkg: Package) -> Content:
         for p in root.iter(P):
             content.pieces.append(paragraph_piece(p))
         # フィールドのコード。ハイパーリンクのURL・メールアドレスが入ることがある
-        codes = [text_piece(el) for el in root.iter(q(W, "instrText"))]
+        codes = _field_codes(root)
         codes += [text_piece(el, q(W, "instr")) for el in root.iter(q(W, "fldSimple"))]
         for code in codes:
             content.pieces.append(code)

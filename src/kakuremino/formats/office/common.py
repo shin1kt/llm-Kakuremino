@@ -1,5 +1,6 @@
 """Word・Excel・PowerPoint に共通する部分（文書のプロパティ、リンク、図形の文字）。"""
 
+import posixpath
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -218,16 +219,31 @@ def _drop_relationships(pkg: Package, rels_part: str, kind: str) -> list[str]:
     return targets
 
 
+def drop_part(pkg: Package, name: str) -> None:
+    """部品と、[Content_Types].xml のその部品の行を消す。"""
+    pkg.remove(name)
+    if pkg.has("[Content_Types].xml"):
+        types = pkg.xml("[Content_Types].xml")
+        for override in list(types.iter(q(_CT, "Override"))):
+            if override.get("PartName", "").lstrip("/") == name:
+                types.remove(override)
+
+
+def drop_relationship(pkg: Package, part: str, rid: str) -> None:
+    """部品の関係のうち、ID が rid のものを消す。"""
+    folder, base = posixpath.split(part)
+    rels = posixpath.join(folder, "_rels", base + ".rels")
+    if pkg.has(rels):
+        root = pkg.xml(rels)
+        for rel in list(root):
+            if rel.get("Id") == rid:
+                root.remove(rel)
+
+
 def _drop_thumbnail(pkg: Package) -> None:
     """縮小画像（1枚目のスライドや1ページ目の絵）を消す。名前などがそのまま読めるため。"""
     for target in _drop_relationships(pkg, "_rels/.rels", "/thumbnail"):
-        name = target.lstrip("/")
-        pkg.remove(name)
-        if pkg.has("[Content_Types].xml"):
-            types = pkg.xml("[Content_Types].xml")
-            for override in list(types.iter(q(_CT, "Override"))):
-                if override.get("PartName", "").lstrip("/") == name:
-                    types.remove(override)
+        drop_part(pkg, target.lstrip("/"))
 
 
 def _drop_attached_template(pkg: Package) -> None:

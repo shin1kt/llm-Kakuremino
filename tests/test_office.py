@@ -861,3 +861,128 @@ def test_raw_check_reads_comments_and_cdata() -> None:
         data = _add_part(fx.docx_file(), "word/unknown.xml", xml)
         with pytest.raises(LeakError):
             mask_bytes("a.docx", data, MAPPINGS)
+
+
+# --- 5周目のレビューの指摘
+
+
+def test_split_field_codes_are_masked() -> None:
+    user, domain = fx.EMAIL.split("@")
+    field = (
+        '<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        f'<w:r><w:instrText> HYPERLINK "mailto:{user}</w:instrText></w:r>'
+        f'<w:r><w:instrText>@{domain}" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>連絡先</w:t></w:r>'
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+    )
+    raw = _all_xml(mask_bytes("a.docx", _docx_with(field), MAPPINGS).data)
+    assert f"mailto:{user}" not in raw
+    assert "mailto:[EMAIL_001]" in raw
+
+
+def test_split_words_in_unread_parts_are_found() -> None:
+    a = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+    first, rest = fx.PERSON[:2], fx.PERSON[2:]
+    xml = f"<x {a}><a:p><a:r><a:t>{first}</a:t></a:r><a:r><a:t>{rest}</a:t></a:r></a:p></x>"
+    with pytest.raises(LeakError):
+        mask_bytes("a.docx", _add_part(fx.docx_file(), "word/unknown.xml", xml), MAPPINGS)
+
+
+def test_hex_ids_are_not_leaks() -> None:
+    abc = [MappingEntry(token="[ORG_009]", original="ABC", type=T.ORG)]
+    data = fx.patch(
+        fx.docx_paragraphs("ABC社"),
+        "word/document.xml",
+        lambda x: (
+            x.replace("<w:p>", '<w:p w:rsidR="00ABC123" w14:paraId="1ABCDE2F">', 1)
+            if "xmlns:w14" in x
+            else x.replace("<w:p>", '<w:p w:rsidR="00ABC123">', 1)
+        ),
+    )
+    assert "00ABC123" in _all_xml(data)
+    raw = _all_xml(mask_bytes("a.docx", data, abc).data)
+    assert "[ORG_009]社" in raw
+
+
+def test_row_numbers_are_not_leaks() -> None:
+    twelve = [MappingEntry(token="[AMOUNT_009]", original="12", type=T.AMOUNT)]
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace(
+            "</sheetData>",
+            '<row r="12"><c r="A12" t="inlineStr"><is><t>数量 12 個</t></is></c></row></sheetData>',
+        ),
+    )
+    raw = _all_xml(mask_bytes("a.xlsx", data, twelve).data)
+    assert "数量 [AMOUNT_009] 個" in raw
+    assert 'r="A12"' in raw
+
+
+def test_pivot_records_part_is_removed() -> None:
+    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    r = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    definition = (
+        f'<pivotCacheDefinition {ns} {r} r:id="rId1" recordCount="1"><cacheFields count="1">'
+        f'<cacheField name="担当"><sharedItems><s v="{fx.PERSON}"/></sharedItems></cacheField>'
+        "</cacheFields></pivotCacheDefinition>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxml'
+        'formats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas'
+        '.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords" '
+        'Target="pivotCacheRecords1.xml"/></Relationships>'
+    )
+    records = f'<pivotCacheRecords {ns} count="1"><r><x v="0"/></r></pivotCacheRecords>'
+    data = fx.xlsx_file()
+    data = _add_part(data, "xl/pivotCache/pivotCacheDefinition1.xml", definition)
+    data = _add_part(data, "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels", rels)
+    data = _add_part(data, "xl/pivotCache/pivotCacheRecords1.xml", records)
+    masked = zipfile.ZipFile(io.BytesIO(mask_bytes("a.xlsx", data, MAPPINGS).data))
+    assert "xl/pivotCache/pivotCacheRecords1.xml" not in masked.namelist()
+    assert (
+        "pivotCacheRecords"
+        not in masked.read("xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels").decode()
+    )
+    root = etree.fromstring(masked.read("xl/pivotCache/pivotCacheDefinition1.xml"))
+    assert root.get("saveData") == "0" and root.get("recordCount") is None
+    assert not [k for k in root.attrib if str(k).endswith("}id")]
+
+
+def _with_validation(validation: str) -> bytes:
+    return _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace("<pageMargins", validation + "<pageMargins", 1),
+    )
+
+
+def test_long_validation_messages_are_cut() -> None:
+    names = [
+        MappingEntry(token=f"[PERSON_{i:03}]", original=n, type=T.PERSON)
+        for i, n in enumerate(("青木", "石井", "上田", "江口"), start=100)
+    ]
+    title = "".join(m.original for m in names)  # 8文字 → トークンで48文字
+    data = _with_validation(
+        '<dataValidations count="1"><dataValidation type="list" sqref="C1" '
+        f'promptTitle="{title}" prompt="入力"><formula1>$A$1:$A$2</formula1>'
+        "</dataValidation></dataValidations>"
+    )
+    masked = mask_bytes("a.xlsx", data, names)
+    assert any("入力規則のメッセージ1件" in n for n in masked.notices)
+    raw = _all_xml(masked.data)
+    shown = re.search(r'promptTitle="([^"]*)"', raw)
+    assert shown is not None
+    assert len(shown[1]) <= 32 and shown[1].endswith("]")  # トークンの途中では切らない
+
+
+def test_too_long_lists_are_refused() -> None:
+    names = [
+        MappingEntry(token=f"[PERSON_{i:03}]", original=f"名前{chr(0x4E00 + i)}", type=T.PERSON)
+        for i in range(100, 130)
+    ]
+    items = ",".join(m.original for m in names)
+    data = _with_validation(
+        '<dataValidations count="1"><dataValidation type="list" sqref="C1">'
+        f'<formula1>"{items}"</formula1></dataValidation></dataValidations>'
+    )
+    with pytest.raises(FormatError, match="文字数の上限"):
+        mask_bytes("a.xlsx", data, names)

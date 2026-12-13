@@ -6,9 +6,17 @@ from dataclasses import dataclass, field
 from lxml import etree
 
 from kakuremino.formats.base import FormatError
-from kakuremino.formats.office.common import Content, drawing_pieces, q, read_common
+from kakuremino.formats.office.common import (
+    Content,
+    drawing_pieces,
+    drop_part,
+    drop_relationship,
+    q,
+    read_common,
+)
 from kakuremino.formats.office.package import BROKEN, OFFICE_REL, Package
 from kakuremino.formats.office.pieces import (
+    LITERAL,
     Piece,
     Slot,
     coded_piece,
@@ -38,6 +46,19 @@ EXTERNAL = "ほかのブックへのリンクがあります。リンク先の�
 SHEET_CUT = (
     "シート名{n}件が、トークンにすると31文字を超えたため、後ろを切りました。"
     "切った部分は復元でもどりません。"
+)
+
+
+# Excel の文字数の上限。トークンは元の語より長いので、マスクすると超えることがある
+TEXT_MAX = 255
+MESSAGE_LIMITS = {"promptTitle": 32, "errorTitle": 32, "prompt": TEXT_MAX, "error": TEXT_MAX}
+MESSAGE_CUT = (
+    "入力規則のメッセージ{n}件が、トークンにすると Excel の文字数の上限を超えたため、"
+    "後ろを切りました。切った部分は復元でもどりません。"
+)
+TOO_LONG = (
+    "{what}が、トークンにすると Excel の文字数の上限（{limit}文字）を超えるため、"
+    "マスク済みファイルを作れません。元のファイルで{what}を短くしてください"
 )
 
 
@@ -71,7 +92,9 @@ def _column(ref: str) -> str:
     return "".join(c for c in ref if c.isalpha())
 
 
-def read(pkg: Package) -> tuple[Content, Book]:
+def read(pkg: Package, refs: bool = True) -> tuple[Content, Book]:
+    """refs が False なら、セル番地（A12 など）を書かない。もれチェックで、番地の数字が
+    マスクした数値に当たらないようにするため。"""
     content = Content()
     workbook = next(
         (t for typ, t, ext in pkg.rels("").values() if typ.endswith("/officeDocument") and not ext),
@@ -103,7 +126,7 @@ def read(pkg: Package) -> tuple[Content, Book]:
             continue
         book.sheets[name] = pkg.xml(target)
         content.body.append(f"## {name}")
-        content.body.append(_read_sheet(pkg, target, strings, content, book))
+        content.body.append(_read_sheet(pkg, target, strings, content, book, refs))
     _read_other(pkg, content, book)
     _read_formulas(pkg, content, book)
     read_common(pkg, content)
@@ -112,7 +135,9 @@ def read(pkg: Package) -> tuple[Content, Book]:
     return content, book
 
 
-def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, book: Book) -> str:
+def _read_sheet(
+    pkg: Package, part: str, strings: list[str], content: Content, book: Book, refs: bool = True
+) -> str:
     root = pkg.xml(part)
     lines = []
     for c in root.iter(q(S, "c")):
@@ -136,7 +161,9 @@ def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, b
                 # 配列数式の結果が入ったセル（数式は左上のセルにだけある）
                 content.pieces.append(text_piece(v))
         if value.strip():
-            lines.append(f"{ref}: {' '.join(value.split())}")
+            shown = " ".join(value.split())
+            # 番地を書かないときも、行の頭に記号を置き、別々のセルにまたがって語ができないようにする
+            lines.append(f"{ref}: {shown}" if refs else f"- {shown}")
     for hf in root.iter(q(S, "headerFooter")):
         for el in hf:
             piece = coded_piece(el, HEADER_CODE)
@@ -167,14 +194,18 @@ def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, b
                 if body is not None:
                     piece = _string_piece(body)
                     content.pieces.append(piece)
-                    content.extra(f"コメント（{comment.get('ref', '')}）", piece.text)
+                    content.extra(_comment_label(comment, refs), piece.text)
         elif typ.endswith("/threadedComment"):
             for comment in pkg.xml(target).iter(q(TC, "threadedComment")):
                 body = comment.find(q(TC, "text"))
                 if body is not None:
                     content.pieces.append(text_piece(body))
-                    content.extra(f"コメント（{comment.get('ref', '')}）", body.text or "")
+                    content.extra(_comment_label(comment, refs), body.text or "")
     return "\n".join(lines)
+
+
+def _comment_label(comment: etree._Element, refs: bool) -> str:
+    return f"コメント（{comment.get('ref', '')}）" if refs else "コメント"
 
 
 def _read_filters(root: etree._Element, content: Content) -> None:
@@ -375,12 +406,39 @@ def after_edit(pkg: Package, content: Content, book: Book, masking: bool) -> lis
         etree.SubElement(inline, q(S, "t")).text = value
     if converted and masking:
         notices.append(NUMBER_TO_TEXT.format(n=converted))
+    if masking:
+        notices += _check_limits(pkg, book)
     # 数式の結果（キャッシュ）は、元の文字（マスクのとき）やトークン（復元のとき）の写しなので
     # 消して、開いたときに計算しなおさせる
     _drop_formula_results(pkg, book)
     if masking:
         _drop_copies(pkg, book)
     return notices
+
+
+def _check_limits(pkg: Package, book: Book) -> list[str]:
+    """Excel の文字数の上限を確かめる。超えると、Excel が開くときに修復を求めて消してしまう。
+
+    入力規則のメッセージは後ろを切る。数式の中の文字列（入力規則の選択肢の一覧を含む）と
+    ヘッダー・フッターは、切ると意味が変わるので、ファイルを作らない。"""
+    for el in _formulas(pkg, book) + list(pkg.xml(book.workbook).iter(q(S, "definedName"))):
+        for m in LITERAL.finditer(el.text or ""):
+            if len(m[1].replace('""', '"')) > TEXT_MAX:
+                raise FormatError(
+                    TOO_LONG.format(what="数式や入力規則の中の文字列", limit=TEXT_MAX)
+                )
+    cut = 0
+    for root in book.sheets.values():
+        for hf in root.iter(q(S, "headerFooter")):
+            if any(len(el.text or "") > TEXT_MAX for el in hf):
+                raise FormatError(TOO_LONG.format(what="ヘッダー・フッター", limit=TEXT_MAX))
+        for validation in root.iter(q(S, "dataValidation"), q(X14, "dataValidation")):
+            for attr, limit in MESSAGE_LIMITS.items():
+                value = validation.get(attr) or ""
+                if len(value) > limit:
+                    validation.set(attr, _cut(value, limit))
+                    cut += 1
+    return [MESSAGE_CUT.format(n=cut)] if cut else []
 
 
 def _drop_formula_results(pkg: Package, book: Book) -> None:
@@ -411,17 +469,24 @@ def _drop_copies(pkg: Package, book: Book) -> None:
                 parent.remove(rph)
     _drop_local_info(pkg.xml(book.workbook))
     # ピボットテーブルは、開いたときに元のセルから作りなおさせる。数値・日付の写しは
-    # トークンに置き換えられないので、データの写し（records）と最小・最大の値を消す
+    # トークンに置き換えられないので、データの写し（records）の部品と最小・最大の値を消し、
+    # 定義も「データを保存していない」形にする（件数が食いちがうと Excel が修復を求めるため）
     for name in pkg.xml_parts("xl/pivotCache/pivotCacheDefinition"):
-        pkg.xml(name).set("refreshOnLoad", "1")
-        for items in pkg.xml(name).iter(q(S, "sharedItems")):
+        definition = pkg.xml(name)
+        definition.set("refreshOnLoad", "1")
+        definition.set("saveData", "0")
+        definition.attrib.pop("recordCount", "")
+        for rid, (typ, target, external) in pkg.rels(name).items():
+            if typ.endswith("/pivotCacheRecords") and not external:
+                drop_part(pkg, target)
+                drop_relationship(pkg, name, rid)
+        definition.attrib.pop(q(OFFICE_REL, "id"), "")
+        for items in definition.iter(q(S, "sharedItems")):
             for attr in ("minValue", "maxValue", "minDate", "maxDate"):
                 items.attrib.pop(attr, "")
+    # 定義から参照されていない records が残っていれば、それも消す
     for name in pkg.xml_parts("xl/pivotCache/pivotCacheRecords"):
-        records = pkg.xml(name)
-        for r in list(records):
-            records.remove(r)
-        records.set("count", "0")
+        drop_part(pkg, name)
 
 
 def _drop_local_info(workbook: etree._Element) -> None:
