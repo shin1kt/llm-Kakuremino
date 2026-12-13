@@ -193,9 +193,19 @@ def _in_margin(item: _Item, page: Page) -> bool:
     )
 
 
+def _page_number_in(number: int) -> re.Pattern[str]:
+    """文の中で、ページ番号として書かれた number（「社外秘 2/5」「- 2 -」「p.2」「2ページ」）。"""
+    edge = r"[\w,.]"
+    return re.compile(
+        rf"(?<!{edge})(?:p\.|page\s*)?{number}(?:(?!{edge})|(?=ページ|頁))", re.IGNORECASE
+    )
+
+
 def _margin_key(item: _Item, number: int) -> tuple[int, int, str]:
-    # 位置は少しずれても同じとみなし、ページ番号（そのページの番号の数字）の違いは無視する
-    shape = re.sub(rf"(?<!\d){number}(?!\d)", "#", "".join(nfkc(item.text).split()), count=1)
+    # 位置は少しずれても同じとみなし、ページ番号の違いだけは無視する。
+    # 金額や日付の中の数字（「1,000円」「1月1日」）は、ページ番号とみなさない
+    marked = _page_number_in(number).sub("#", nfkc(item.text), count=1)
+    shape = "".join(marked.split())
     return round(item.bbox[0] / 10), round(item.bbox[1] / 10), shape
 
 

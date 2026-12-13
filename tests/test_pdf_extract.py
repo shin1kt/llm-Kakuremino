@@ -325,3 +325,33 @@ def test_broken_coordinates_are_reported() -> None:
 
     with pytest.raises(FormatError, match="PDFとして読めません"):
         extract.extract_bytes(b"", PdfConfig(), Backend())
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("合計 1,000円", "合計 2,000円"), ("2024年1月1日", "2024年2月1日"), ("No.1", "No.2")],
+)
+def test_numbers_that_are_not_page_numbers_keep_footers_apart(first: str, second: str) -> None:
+    def page(text: str) -> Page:
+        return page_of(
+            Block([line("本文", 60, 300, 200, 312)]), Block([line(text, 60, 760, 200, 772)])
+        )
+
+    body = extract.to_document(PdfContent([page(first), page(second)]), PdfConfig()).body
+    assert extract.COMMON_HEADING not in body
+    assert in_order(body, "<!-- page 1 -->", first, "<!-- page 2 -->", second)
+
+
+@pytest.mark.parametrize(
+    "template", ["社外秘 {} / 3", "- {} -", "p.{}", "Page {}", "{}ページ 社外秘"]
+)
+def test_page_numbers_inside_footer_are_ignored(template: str) -> None:
+    pages = [
+        page_of(
+            Block([line("本文", 60, 300, 200, 312)]),
+            Block([line(f"株式会社テスト {template.format(n)}", 60, 760, 300, 772)]),
+        )
+        for n in (1, 2, 3)
+    ]
+    body = extract.to_document(PdfContent(pages), PdfConfig()).body
+    assert body.count("株式会社テスト") == 1
