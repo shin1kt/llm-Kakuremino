@@ -7,6 +7,9 @@ import streamlit as st
 from kakuremino import workflow
 from kakuremino.config import Config
 from kakuremino.files import DecodeError, decode_text
+from kakuremino.formats import OFFICE_SUFFIXES, TEXT_SUFFIXES, is_office, office
+from kakuremino.formats.base import FormatError
+from kakuremino.models import Session
 from kakuremino.restore.report import RestoreReport
 from kakuremino.restore.restorer import restore_text
 from kakuremino.store.crypto import WrongPasswordError
@@ -19,14 +22,33 @@ def session_label(info: SessionInfo) -> str:
     return f"{info.memo or '（メモなし）'} · {when} · {info.count}件 · {info.session_id[:4]}"
 
 
+READABLE = sorted(TEXT_SUFFIXES | OFFICE_SUFFIXES)
+
+
 def _load_upload() -> None:
     upload = st.session_state.reply_upload
+    st.session_state.reply_file = None
     if upload is None:
         return
     try:
-        st.session_state.reply_text = decode_text(upload.getvalue())
-    except DecodeError as e:
+        if is_office(upload.name):
+            text = office.extract_bytes(upload.name, upload.getvalue()).text
+            # 文章を書きかえていなければ、ファイルのまま復元する
+            st.session_state.reply_file = (upload.name, upload.getvalue(), text)
+        else:
+            text = decode_text(upload.getvalue())
+    except (DecodeError, FormatError) as e:
         st.session_state.reply_error = str(e)
+        return
+    st.session_state.reply_text = text
+
+
+def _reply_file(text: str) -> tuple[str, bytes] | None:
+    """読みこんだ Office ファイル。読んだあとで文章を書きかえていたら None。"""
+    value = st.session_state.get("reply_file")
+    if not value or value[2] != text:
+        return None
+    return value[0], value[1]
 
 
 def render(config: Config) -> None:
@@ -41,8 +63,8 @@ def render(config: Config) -> None:
         with components.card("restore9"):
             st.markdown("**AIの返事**")
             st.file_uploader(
-                "ファイルからよむ（.txt / .md）",
-                type=["txt", "md"],
+                f"ファイルからよむ（{' / '.join(READABLE)}）",
+                type=[s.lstrip(".") for s in READABLE],
                 key="reply_upload",
                 on_change=_load_upload,
             )
@@ -51,14 +73,32 @@ def render(config: Config) -> None:
             text = st.text_area("または、はりつける", height=220, key="reply_text")
             session = state.restore().session
             ready = session is not None and bool(text.strip())
+            reply_file = _reply_file(text)
+            if st.session_state.get("reply_file") and reply_file is None:
+                st.caption("文章を書きかえたので、ファイルではなくテキストだけをもどします。")
             if st.button("ミノを脱がせる", type="primary", disabled=not ready) and session:
-                state.restore().report = restore_text(
-                    text, session.mappings, workflow.scale_factor(session)
-                )
+                _restore(text, reply_file, session)
             if session is None:
                 st.caption("先に、左で対応表をひらいてください。")
         if report := state.restore().report:
-            _render_report(report)
+            _render_report(report, state.restore().restored_file)
+
+
+def _restore(text: str, reply_file: tuple[str, bytes] | None, session: Session) -> None:
+    rs = state.restore()
+    factor = workflow.scale_factor(session)
+    rs.restored_file = None
+    if reply_file is None:
+        rs.report = restore_text(text, session.mappings, factor)
+        return
+    name, data = reply_file
+    try:
+        restored, rs.report = office.restore_bytes(name, data, session.mappings, factor)
+    except FormatError as e:
+        st.error(str(e))
+        rs.report = None
+        return
+    rs.restored_file = (name, restored)
 
 
 def _choose_session(config: Config) -> None:
@@ -70,6 +110,7 @@ def _choose_session(config: Config) -> None:
     if not options:
         st.caption("対応表がまだありません。「マスク」で作ってください。")
         rs.session, rs.report, rs.opened = None, None, ""
+        rs.restored_file = None
         return
 
     def label(key: str) -> str:
@@ -86,6 +127,7 @@ def _choose_session(config: Config) -> None:
     )
     if chosen != rs.opened:
         rs.session, rs.report, rs.opened = None, None, chosen
+        rs.restored_file = None
     if chosen in memory:
         rs.session = memory[chosen]
     elif rs.session is None:
@@ -102,7 +144,20 @@ def _choose_session(config: Config) -> None:
         st.success("対応表をひらきました")
 
 
-def _render_report(report: RestoreReport) -> None:
+def _render_report(report: RestoreReport, restored_file: tuple[str, bytes] | None) -> None:
+    if restored_file:
+        with components.card("restore12"):
+            name, data = restored_file
+            suffix = name.rpartition(".")[2]
+            st.markdown("**元にもどしたファイル**")
+            st.caption("ファイルの書式のまま、トークンを元の言葉にもどしました。")
+            st.download_button(
+                f"ファイル（.{suffix}）で保存",
+                data,
+                file_name=f"restored.{suffix}",
+                mime="application/octet-stream",
+                on_click="ignore",
+            )
     with components.card("restore10"):
         st.markdown("**元にもどした結果**")
         components.restored_text(report.segments)

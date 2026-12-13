@@ -5,7 +5,7 @@ import pytest
 from typer.testing import CliRunner, Result
 
 from kakuremino.cli import app
-from tests.fixtures import make_fixtures
+from tests.fixtures import make_fixtures, make_office
 
 runner = CliRunner()
 TEXT = "山田商店\r\nsato@example.com 03-1234-5678 1,000円\r\n"
@@ -166,6 +166,92 @@ def test_restore_rejects_pdf(work: Path) -> None:
         work, "restore", str(work / "in.pdf"), "--session", "x", "--out", str(work / "o.md")
     )
     assert result.exit_code == 2
+
+
+def _mask_office(work: Path, name: str, *extra: str, words: str = "") -> Result:
+    (work / "d.csv").write_text(
+        f"{make_office.PERSON},PERSON\n{make_office.ORG},ORG\n{words}", encoding="utf-8"
+    )
+    return run(
+        work,
+        "mask",
+        str(work / name),
+        "--out",
+        str(work / "out.md"),
+        *extra,
+        "--session-pass-env",
+        "KP",
+        "--no-llm",
+        "--yes",
+    )
+
+
+def test_mask_and_restore_docx(work: Path) -> None:
+    (work / "in.docx").write_bytes(make_office.docx_file())
+    result = _mask_office(work, "in.docx", "--file-out", str(work / "masked.docx"))
+    assert result.exit_code == 0, result.output
+    assert "マスク済みファイル" in result.output
+    masked = (work / "masked.docx").read_bytes()
+    from kakuremino.formats.office import extract_bytes
+
+    text = extract_bytes("m.docx", masked).text
+    assert make_office.PERSON not in text and "[PERSON_001]" in text
+    session = result.output.split("セッションID: ")[1].split()[0]
+
+    restored = run(
+        work,
+        "restore",
+        str(work / "masked.docx"),
+        "--session",
+        session,
+        "--out",
+        str(work / "restored.docx"),
+        "--session-pass-env",
+        "KP",
+    )
+    assert restored.exit_code == 0, restored.output
+    back = extract_bytes("r.docx", (work / "restored.docx").read_bytes()).body
+    assert back == extract_bytes("i.docx", make_office.docx_file()).body
+
+
+def test_mask_xlsx_reports_file_notices(work: Path) -> None:
+    (work / "in.xlsx").write_bytes(make_office.xlsx_file())
+    result = _mask_office(
+        work,
+        "in.xlsx",
+        "--file-out",
+        str(work / "masked.xlsx"),
+        words=f"{make_office.AMOUNT},AMOUNT\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "文字列にしました" in result.output.replace("\n", "")
+
+
+@pytest.mark.parametrize(
+    ("name", "file_out"), [("in.md", "o.docx"), ("in.docx", "o.xlsx"), ("in.docx", "in.docx")]
+)
+def test_file_out_must_match_input(work: Path, name: str, file_out: str) -> None:
+    (work / "in.docx").write_bytes(make_office.docx_file())
+    result = _mask_office(work, name, "--file-out", str(work / file_out))
+    assert result.exit_code == 2
+
+
+def test_restore_office_needs_same_suffix(work: Path) -> None:
+    (work / "in.docx").write_bytes(make_office.docx_file())
+    result = run(
+        work, "restore", str(work / "in.docx"), "--session", "x", "--out", str(work / "o.md")
+    )
+    assert result.exit_code == 2
+
+
+def test_leaking_file_is_not_written(work: Path) -> None:
+    (work / "in.docx").write_bytes(make_office.docx_paragraphs("担当 山田", "太郎 です"))
+    # 本文では段落の区切りをはさんで1語として見つかるが、ファイルでは置き換えられない
+    result = _mask_office(work, "in.docx", "--file-out", str(work / "masked.docx"))
+    assert result.exit_code == 1
+    assert "ファイルは作りませんでした" in result.output
+    assert not (work / "masked.docx").exists()
+    assert not (work / "out.md").exists()
 
 
 def test_missing_password(work: Path) -> None:

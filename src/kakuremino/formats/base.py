@@ -1,8 +1,12 @@
 """ファイル形式ごとの処理で共通に使うもの（実装計画 §8.1）。"""
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
+
+from kakuremino.models import MappingEntry
+from kakuremino.restore.report import RestoreReport
 
 # 本文以外の情報（メタデータ・注釈など）を、本文のあとにまとめるときの見出し
 EXTRAS_HEADING = "<!-- 本文以外の情報（メタデータ・注釈など） -->"
@@ -37,6 +41,22 @@ class ExtractedDoc:
 
 
 class DocumentHandler(Protocol):
-    """形式ごとの処理。マスク・復元をファイルに書き戻す処理はフェーズ4で加える。"""
+    """形式ごとの処理。"""
 
     def extract_text(self, path: Path) -> ExtractedDoc: ...
+
+
+class RewritableHandler(DocumentHandler, Protocol):
+    """マスク・復元を、元の書式のままファイルに書きもどせる形式（Word・Excel・PowerPoint）。"""
+
+    def apply_mask(self, path: Path, mappings: list[MappingEntry], out: Path) -> list[str]:
+        """マスクしたファイルを書き出し、利用者への注意を返す。"""
+        ...
+
+    def apply_restore(
+        self,
+        path: Path,
+        mappings: list[MappingEntry],
+        out: Path,
+        scale_factor: Decimal | None = None,
+    ) -> RestoreReport: ...

@@ -16,7 +16,7 @@ from kakuremino.detect import detect_all
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.doctor import Status, run_checks
 from kakuremino.files import DecodeError, decode_text, write_private
-from kakuremino.formats import SUFFIXES, TEXT_SUFFIXES, read_document
+from kakuremino.formats import OFFICE_SUFFIXES, SUFFIXES, TEXT_SUFFIXES, is_office, read_document
 from kakuremino.formats.base import ExtractedDoc, FormatError
 from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS
@@ -63,22 +63,28 @@ def _load_config(path: Path | None) -> Config:
         _fail(str(e), 2)
 
 
+def _read_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as e:
+        _fail(f"ファイルを読めません: {path.name}（{e.strerror}）", 2)
+
+
 def _read_text(path: Path) -> str:
     if path.suffix.lower() not in TEXT_SUFFIXES:
-        _fail(f"読めるのは {', '.join(sorted(TEXT_SUFFIXES))} だけです: {path.name}", 2)
+        readable = sorted(TEXT_SUFFIXES | OFFICE_SUFFIXES)
+        _fail(f"読めるのは {', '.join(readable)} だけです: {path.name}", 2)
     try:
         return decode_text(path.read_bytes())
     except (OSError, DecodeError) as e:
         _fail(f"ファイルを読めません: {path.name}（{e}）", 2)
 
 
-def _read_document(path: Path, cfg: Config) -> ExtractedDoc:
+def _read_document(path: Path, data: bytes, cfg: Config) -> ExtractedDoc:
     if path.suffix.lower() not in SUFFIXES:
         _fail(f"読めるのは {', '.join(sorted(SUFFIXES))} だけです: {path.name}", 2)
     try:
-        return read_document(path.name, path.read_bytes(), cfg.pdf)
-    except OSError as e:
-        _fail(f"ファイルを読めません: {path.name}（{e.strerror}）", 2)
+        return read_document(path.name, data, cfg.pdf)
     except FormatError as e:
         _fail(f"ファイルを読めません: {path.name}（{e}）", 2)
 
@@ -155,9 +161,16 @@ def _read_disabled(path: Path) -> set[str]:
 @app.command()
 def mask(
     input_file: Annotated[
-        Path, typer.Argument(metavar="INPUT", help="元の資料（.txt / .md / .pdf）")
+        Path,
+        typer.Argument(
+            metavar="INPUT", help="元の資料（.txt / .md / .pdf / .docx / .xlsx / .pptx）"
+        ),
     ],
     out: Annotated[Path, typer.Option(help="マスク済みテキストの出力先")],
+    file_out: Annotated[
+        Path | None,
+        typer.Option(help="マスク済みファイル（.docx / .xlsx / .pptx。入力と同じ形式）の出力先"),
+    ] = None,
     dump_detections: Annotated[
         Path | None, typer.Option(help="検出結果（JSON）の出力先。原文の語句を含む")
     ] = None,
@@ -179,12 +192,18 @@ def mask(
             cfg.mask = MaskConfig.model_validate({**cfg.mask.model_dump(), "numbers_mode": numbers})
         except ValidationError:
             _fail("--numbers は token / scale / magnitude / keep のどれかです", 2)
-    doc = _read_document(input_file, cfg)
+    if file_out and (
+        not is_office(input_file.name) or file_out.suffix.lower() != input_file.suffix.lower()
+    ):
+        _fail("--file-out は、.docx / .xlsx / .pptx の資料と同じ形式で指定してください", 2)
+    paths = [p.resolve() for p in (input_file, out, dump_detections, file_out) if p]
+    if len(set(paths)) < len(paths):
+        _fail("出力先がほかのファイルと同じです", 2)
+    data = _read_bytes(input_file)
+    doc = _read_document(input_file, data, cfg)
     text = doc.text
     for notice in doc.notices:
         typer.secho(f"注意: {notice}", fg=typer.colors.YELLOW, err=True)
-    if any(out.resolve() == p.resolve() for p in (input_file, dump_detections) if p):
-        _fail("出力先がほかのファイルと同じです", 2)
     password = _password(session_pass_env, confirm=True)
 
     try:
@@ -238,6 +257,16 @@ def mask(
     if leaks := find_leaks(masked.text, masked.mappings):
         tokens = "、".join(m.token for m in leaks)
         _fail(f"もれチェックに失敗しました。元の語が本文に残っています: {tokens}")
+    masked_file = None
+    if file_out:
+        from kakuremino.formats import office
+
+        try:
+            masked_file = office.mask_bytes(input_file.name, data, masked.mappings)
+        except FormatError as e:
+            _fail(f"マスク済みファイルを作れませんでした: {e}")
+        for notice in masked_file.notices:
+            typer.secho(f"注意: {notice}", fg=typer.colors.YELLOW, err=True)
 
     # 対応表がないと元に戻せないので、先に保存する
     session = workflow.make_session(masked, cfg, [input_file.name])
@@ -249,28 +278,49 @@ def mask(
     header = instruction(cfg.mask) if cfg.mask.add_instruction_header else ""
     _write(out, (header + masked.text).encode())
     typer.echo(f"{len(masked.mappings)}種類の語にミノをかぶせました: {out}")
+    if file_out and masked_file:
+        _write(file_out, masked_file.data)
+        typer.echo(f"マスク済みファイル: {file_out}")
     typer.echo(f"セッションID: {session.session_id}")
 
 
 @app.command()
 def restore(
-    input_file: Annotated[Path, typer.Argument(metavar="INPUT", help="AIの返事（.txt / .md）")],
+    input_file: Annotated[
+        Path,
+        typer.Argument(metavar="INPUT", help="AIの返事（.txt / .md / .docx / .xlsx / .pptx）"),
+    ],
     session: Annotated[str, typer.Option(help="セッションID")],
-    out: Annotated[Path, typer.Option(help="復元したテキストの出力先")],
+    out: Annotated[Path, typer.Option(help="復元した結果の出力先（ファイルなら入力と同じ形式）")],
     session_pass_env: PassEnvOption = None,
     config: ConfigOption = None,
 ) -> None:
     """AIの返事からミノを脱がせる。"""
     cfg = _load_config(config)
-    text = _read_text(input_file)
+    office_file = is_office(input_file.name)
+    if office_file and out.suffix.lower() != input_file.suffix.lower():
+        _fail(f"出力先は入力と同じ形式（{input_file.suffix}）にしてください", 2)
+    if out.resolve() == input_file.resolve():
+        _fail("出力先が入力と同じです", 2)
+    data = _read_bytes(input_file) if office_file else b""
+    text = "" if office_file else _read_text(input_file)
     password = _password(session_pass_env, confirm=False)
     try:
         loaded = SessionStore(cfg.store.session_dir).load(session, password)
     except (SessionError, WrongPasswordError) as e:
         _fail(str(e))
     factor: Decimal | None = workflow.scale_factor(loaded)
-    report = restore_text(text, loaded.mappings, factor)
-    _write(out, report.text.encode())
+    if office_file:
+        from kakuremino.formats import office
+
+        try:
+            restored, report = office.restore_bytes(input_file.name, data, loaded.mappings, factor)
+        except FormatError as e:
+            _fail(f"ファイルを読めません: {input_file.name}（{e}）", 2)
+        _write(out, restored)
+    else:
+        report = restore_text(text, loaded.mappings, factor)
+        _write(out, report.text.encode())
     typer.echo(f"{report.restored}か所を元にもどしました: {out}")
     for label, items in (
         ("書き方がゆれていたトークン", report.fuzzy),
