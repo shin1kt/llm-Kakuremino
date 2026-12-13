@@ -26,6 +26,16 @@ _X_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
 _SEPARATOR = "\x00"
 # 段落の ID や GUID の入る属性。16進数の値が「ABC」のような語に当たるので調べない
 _ID_ATTRS = ("paraId", "textId", "durableId", "itemID", "guid", "uid", "id", "uniqueId")
+# 16進数の ID を値に入れる要素（<w:rsid w:val="00ABC123"/> など）
+_HEX_VALUE = re.compile(r"[0-9A-Fa-f]{8}")
+# フォント名の属性（スタイルの部品にある「Calibri」などに当たらないように）
+_FONT_ATTRS = ("ascii", "hAnsi", "eastAsia", "cs", "typeface", "panose")
+# 位置や番号を表す要素の数値と、共有文字列の番号。数字だけの語に当たるので除く
+_NUMERIC_ELEMENTS = re.compile(
+    r"<((?:\w+:)?(?:colOff|rowOff|posOffset|col|row|idx|ptCount|order))(?:\s[^>]*)?>"
+    r"\s*-?\d+\s*</\1>"
+    r"|(<c\b[^>]*\bt=\"s\"[^>]*>)\s*<v>\d+</v>"
+)
 _GUID = re.compile(r"\{?[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}?")
 # 名前空間や部品の種類を表す属性。「Microsoft」のような語に当たるので調べない
 _SCHEMA_ATTRS = ("Ignorable", "PartName", "ContentType", "Type", "Requires", "uri", "ProgID")
@@ -33,7 +43,7 @@ _SCHEMA_VALUE = re.compile(r"https?://(schemas\.|purl\.org/|www\.w3\.org/)|urn:s
 # Office が自動で書く部品（テーマ・フォント・スタイル・アプリの情報）。利用者の書いた文字は入らない
 _SKIP_PARTS = re.compile(
     r"^docProps/app\.xml$|^\[Content_Types\]\.xml$"
-    r"|(^|/)(theme/theme\d*|fontTable|styles|stylesWithEffects|webSettings|calcChain)\.xml$"
+    r"|(^|/)(theme/theme\d*|fontTable|webSettings|calcChain)\.xml$"
 )
 # 数字だけの語を調べる属性（文字の入る属性）。座標や大きさの数値に当たらないように限る
 _TEXT_ATTRS = ("Target", "descr", "title", "tooltip", "display", "alt", "string", "v", "n")
@@ -54,7 +64,9 @@ def _skip_attr(name: str, value: str) -> bool:
         name.startswith("xmlns")
         or local in _SCHEMA_ATTRS
         or local in _ID_ATTRS
+        or local in _FONT_ATTRS
         or local.startswith("rsid")
+        or (local == "val" and bool(_HEX_VALUE.fullmatch(value.strip())))
         or bool(_GUID.fullmatch(value.strip()))
         or bool(_SCHEMA_VALUE.match(value.strip()))
     )
@@ -101,6 +113,7 @@ def _values(xml: str) -> tuple[list[str], list[str]]:
     """（文字の値, 数字を調べない属性の値）。文字の値は、XML の文字・コメント・CDATA と、
     文字の入る属性の値。"""
     texts = [m[1] if m[1] is not None else m[2] for m in _HIDDEN.finditer(xml)]
+    xml = _NUMERIC_ELEMENTS.sub(lambda m: m[2] or "><", xml)
     texts += [m[1] for m in _TEXT.finditer(_HIDDEN.sub("><", xml))]
     others: list[str] = []
     for m in _ATTR.finditer(_HIDDEN.sub("><", xml)):

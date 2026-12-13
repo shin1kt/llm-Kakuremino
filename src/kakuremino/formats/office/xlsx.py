@@ -434,14 +434,16 @@ def after_edit(pkg: Package, content: Content, book: Book, masking: bool) -> lis
 
 
 _CANONICAL_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[Ee][+-]?\d+)?")
-_ISO_DATE = re.compile(r"\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z?)?")
+# Excel が数値として正しく持てるけた数。カード番号のような長い番号は文字列のままにする
+_NUMBER_DIGITS = 15
 
 
 def _restore_numbers(book: Book) -> None:
-    """マスクで文字列にした数値・日付のセルを、復元したら数値・日付のセルにもどす。
+    """マスクで文字列にした数値のセルを、復元したら数値のセルにもどす。
 
-    トークンだけが入っていたセルで、もどした文字が Excel の書く数値・日付の形のものに限る
-    （「0312…」のような、先頭が 0 の番号は文字列のままにする）。"""
+    トークンだけが入っていたセルで、もどした文字が Excel の書く数値の形のものに限る
+    （「0312…」のような先頭が 0 の番号や、16けた以上の番号は文字列のままにする）。
+    Excel の日付は数値のセルなので、これでもどる。"""
     for cell, piece, before in book.inline:
         inline = cell.find(q(S, "is"))
         if inline is None or not piece_changed(piece):
@@ -449,12 +451,10 @@ def _restore_numbers(book: Book) -> None:
         if not FUZZY_TOKEN.fullmatch(before.strip()):
             continue
         value = piece.text.strip()
-        if _CANONICAL_NUMBER.fullmatch(value):
-            cell.attrib.pop("t", "")
-        elif _ISO_DATE.fullmatch(value):
-            cell.set("t", "d")
-        else:
+        digits = sum(c.isdigit() for c in re.split("[Ee]", value)[0])
+        if not _CANONICAL_NUMBER.fullmatch(value) or digits > _NUMBER_DIGITS:
             continue
+        cell.attrib.pop("t", "")
         v = etree.Element(q(S, "v"))
         v.text = value
         inline.addprevious(v)

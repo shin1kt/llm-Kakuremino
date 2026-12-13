@@ -1099,3 +1099,88 @@ def test_restored_numbers_are_numbers_again() -> None:
     ]
     assert int(fx.AMOUNT) in values
     assert fx.AMOUNT not in values
+
+
+# --- 7周目（最後）のレビューの指摘
+
+
+def test_hex_ids_in_settings_are_not_leaks() -> None:
+    abc = [MappingEntry(token="[ORG_009]", original="ABC", type=T.ORG)]
+    data = fx.patch(
+        fx.docx_paragraphs("ABC社"),
+        "word/settings.xml",
+        lambda x: x.replace(
+            "</w:settings>", '<w:rsids><w:rsid w:val="00ABC123"/></w:rsids></w:settings>'
+        ),
+    )
+    assert "00ABC123" in _all_xml(data)
+    mask_bytes("a.docx", data, abc)
+
+
+def test_number_formats_are_checked() -> None:
+    fmt = (
+        f'<numFmts count="1"><numFmt numFmtId="200" formatCode="#,##0&quot;円（{fx.PERSON}）'
+        '&quot;"/></numFmts>'
+    )
+    data = _xlsx_with("xl/styles.xml", lambda x: re.sub(r"(<styleSheet[^>]*>)", r"\1" + fmt, x))
+    with pytest.raises(LeakError):
+        mask_bytes("a.xlsx", data, MAPPINGS)
+
+
+def test_positions_and_string_indexes_are_not_leaks() -> None:
+    number = [MappingEntry(token="[AMOUNT_009]", original="12345", type=T.AMOUNT)]
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace(
+            "</sheetData>", '<row r="9"><c r="A9" t="s"><v>12345</v></c></row></sheetData>'
+        ),
+    )
+    xdr = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"'
+    data = _add_part(
+        data, "xl/drawings/unknown.xml", f"<x {xdr}><xdr:colOff>12345</xdr:colOff></x>"
+    )
+    mask_bytes("a.xlsx", data, number)
+
+
+def test_new_chart_types_lose_their_data_link() -> None:
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    prs = Presentation(io.BytesIO(fx.pptx_file()))
+    chart_data = CategoryChartData()  # type: ignore[no-untyped-call]
+    chart_data.categories = ["春"]
+    chart_data.add_series("件数", (1,))  # type: ignore[no-untyped-call]
+    prs.slides[0].shapes.add_chart(
+        XL_CHART_TYPE.PIE, Inches(1), Inches(1), Inches(3), Inches(3), chart_data
+    )
+    buf = io.BytesIO()
+    prs.save(buf)
+    cx = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+    # 新しいグラフ（chartEx）の cx:externalData を、同じ関係を指す形でまねる
+    data = fx.patch(
+        buf.getvalue(),
+        next(n for n in zipfile.ZipFile(buf).namelist() if re.search(r"charts/chart\d+\.xml$", n)),
+        lambda x: x.replace("<c:externalData", f'<cx:externalData xmlns:cx="{cx}"', 1).replace(
+            "</c:externalData>", "</cx:externalData>", 1
+        ),
+    )
+    raw = _all_xml(mask_bytes("a.pptx", data, MAPPINGS).data)
+    assert "externalData" not in raw
+
+
+def test_long_text_numbers_stay_text_after_restore() -> None:
+    card = [MappingEntry(token="[ID_009]", original="4111111111111111", type=T.ORG)]
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace(
+            "</sheetData>",
+            '<row r="9"><c r="A9" t="inlineStr"><is><t>4111111111111111</t></is></c></row>'
+            "</sheetData>",
+        ),
+    )
+    restored, _ = restore_bytes("m.xlsx", mask_bytes("a.xlsx", data, card).data, card)
+    raw = _all_xml(restored)
+    cell = re.search(r'<c r="A9"[^>]*>.*?</c>', raw)
+    assert cell is not None
+    assert 't="inlineStr"' in cell[0] and "4111111111111111</t>" in cell[0]

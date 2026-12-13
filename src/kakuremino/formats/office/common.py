@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from lxml import etree
 
-from kakuremino.formats.office.package import REL_NS, Package
+from kakuremino.formats.office.package import OFFICE_REL, REL_NS, Package
 from kakuremino.formats.office.pieces import Piece, Slot, text_piece
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -219,8 +219,9 @@ def drop_chart_data(pkg: Package) -> list[str]:
     for chart, rid, target in found:
         drop_part(pkg, target)
         drop_relationship(pkg, chart, rid)
+        # 消した関係を指す要素（c:externalData・新しいグラフの cx:externalData）も消す
         root = pkg.xml(chart)
-        for el in list(root.iter(q(CHART, "externalData"))):
+        for el in [e for e in root.iter() if e.get(q(OFFICE_REL, "id")) == rid]:
             parent = el.getparent()
             if parent is not None:
                 parent.remove(el)
