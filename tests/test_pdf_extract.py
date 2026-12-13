@@ -313,3 +313,15 @@ def test_reading_is_serialized() -> None:
         finally:
             pymupdf_backend._LOCK.release()
         assert "山田太郎" in future.result(timeout=5).body
+
+
+def test_broken_coordinates_are_reported() -> None:
+    inf = float("inf")
+    page = page_of(Block([line("本文", inf, inf, inf, inf)]))
+
+    class Backend:
+        def read(self, data: bytes) -> PdfContent:
+            return PdfContent([page])
+
+    with pytest.raises(FormatError, match="PDFとして読めません"):
+        extract.extract_bytes(b"", PdfConfig(), Backend())

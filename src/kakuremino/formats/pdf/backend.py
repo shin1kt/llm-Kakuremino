@@ -64,6 +64,9 @@ class PdfContent:
     attachments: int = 0  # 添付ファイルの数（中身は検査しない）
 
 
+BROKEN = "PDFとして読めません。ファイルが壊れていないか確かめてください"
+
+
 class PdfReadError(Exception):
     """PDF を読めない。文面は利用者にそのまま見せる（原文を含めない）。"""
 

@@ -14,6 +14,7 @@ from kakuremino import log
 from kakuremino.config import PdfConfig
 from kakuremino.formats.base import ExtractedDoc, FormatError
 from kakuremino.formats.pdf.backend import (
+    BROKEN,
     BBox,
     Block,
     Line,
@@ -307,7 +308,11 @@ def extract_bytes(
         content = (backend or _default_backend()).read(data)
     except PdfReadError as e:
         raise FormatError(str(e)) from e
-    return to_document(content, config)
+    try:
+        return to_document(content, config)
+    except Exception as e:
+        # 座標がおかしいなど、開けても中身が壊れていることがある
+        raise FormatError(BROKEN) from e
 
 
 class PdfHandler:

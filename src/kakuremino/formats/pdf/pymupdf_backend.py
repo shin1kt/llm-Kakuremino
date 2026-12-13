@@ -17,6 +17,7 @@ import pdfplumber
 import pymupdf
 
 from kakuremino.formats.pdf.backend import (
+    BROKEN,
     BBox,
     Block,
     Extra,
@@ -26,8 +27,6 @@ from kakuremino.formats.pdf.backend import (
     PdfReadError,
     Table,
 )
-
-BROKEN = "PDFとして読めません。ファイルが壊れていないか確かめてください"
 
 METADATA_LABELS = {
     "title": "タイトル",
