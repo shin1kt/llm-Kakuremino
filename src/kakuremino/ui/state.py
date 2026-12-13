@@ -7,6 +7,7 @@ import streamlit as st
 from pydantic import ValidationError
 
 from kakuremino.config import Config
+from kakuremino.formats.office import MaskedFile
 from kakuremino.mask.masker import MaskResult
 from kakuremino.models import EntityType, Session, Span
 from kakuremino.restore.report import RestoreReport
@@ -25,6 +26,10 @@ class MaskState:
     notices: list[str] = field(default_factory=list)
     # 本文以外の情報（PDF のメタデータなど）が始まる位置
     extras_start: int | None = None
+    # Office ファイルから読んだときの元のファイル。マスク済みファイルを作るのに使う
+    file_data: bytes | None = None
+    masked_file: MaskedFile | None = None
+    file_error: str = ""
     result: MaskResult | None = None
     # 「ミノをかぶせる」のたびに作り、保存するまではここにだけある
     session: Session | None = None
@@ -37,6 +42,8 @@ class RestoreState:
     # どの選択肢で開いたか。選び直したら session を捨てる
     opened: str = ""
     report: RestoreReport | None = None
+    # Office ファイルを復元したときの (ファイル名, 中身)
+    restored_file: tuple[str, bytes] | None = None
 
 
 def mask() -> MaskState:

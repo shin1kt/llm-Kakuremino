@@ -1,0 +1,165 @@
+"""Word（.docx）。実装計画 §8.5。"""
+
+from collections.abc import Iterator
+
+from lxml import etree
+
+from kakuremino.formats.base import FormatError
+from kakuremino.formats.office.common import MC, Content, q, read_common, under
+from kakuremino.formats.office.package import BROKEN, Package
+from kakuremino.formats.office.pieces import Piece, Slot, text_piece
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+W15 = "http://schemas.microsoft.com/office/word/2012/wordml"
+_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+P, T, TBL, TR, TC = (q(W, n) for n in ("p", "t", "tbl", "tr", "tc"))
+_SEPARATORS = {q(W, "tab"): "\t", q(W, "br"): "\n", q(W, "cr"): "\n"}
+_AUTHORS = (q(W, "author"), q(W15, "author"))
+_PARTS = {
+    "header": "ヘッダー・フッター",
+    "footer": "ヘッダー・フッター",
+    "footnotes": "脚注",
+    "endnotes": "文末脚注",
+}
+TRACKED = (
+    "変更履歴（削除した文字など）が残っています。削除した文字はマスクされず、マスク済みの"
+    "ファイルにも残ります。Wordで変更履歴をすべて承諾してから読みこんでください。"
+)
+
+
+def _nearest_p(element: etree._Element) -> etree._Element | None:
+    """element を含むいちばん内側の段落。テキストボックスの中なら、その中の段落になる。"""
+    parent = element.getparent()
+    while parent is not None and parent.tag != P:
+        parent = parent.getparent()
+    return parent
+
+
+def paragraph_piece(p: etree._Element) -> Piece:
+    slots = []
+    for el in p.iter(T, *_SEPARATORS):
+        if _nearest_p(el) is not p:
+            continue
+        if el.tag == T:
+            slots.append(Slot(el, preserve=True))
+        else:
+            slots.append(Slot(el, fixed=_SEPARATORS[el.tag]))
+    return Piece(slots)
+
+
+def _shown(p: etree._Element) -> bool:
+    # テキストボックスは、新しい形式（mc:Choice）と古い形式（mc:Fallback）の両方に入っている
+    return not under(p, q(MC, "Fallback"))
+
+
+def _paragraphs(p: etree._Element) -> Iterator[str]:
+    """段落の文字と、その中のテキストボックスの段落の文字。"""
+    yield paragraph_piece(p).text
+    for inner in p.iter(P):
+        if inner is not p and _shown(inner) and _nearest_p(inner) is p:
+            yield from _paragraphs(inner)
+
+
+def _cell_text(tc: etree._Element) -> str:
+    texts: list[str] = []
+    for el in tc:
+        texts.extend(_block_lines(el))
+    return " ".join(" ".join(t.split()) for t in texts if t.strip()).replace("|", "｜")
+
+
+def _block_lines(el: etree._Element) -> Iterator[str]:
+    if el.tag == P:
+        yield from _paragraphs(el)
+    elif el.tag == TBL:
+        rows = [
+            [_cell_text(tc) for tc in tr.iter(TC) if tc.getparent() is tr] for tr in el.iter(TR)
+        ]
+        rows = [r for r in rows if any(r)]
+        if rows:
+            width = max(len(r) for r in rows)
+            out = ["| " + " | ".join(r + [""] * (width - len(r))) + " |" for r in rows]
+            out.insert(1, "| " + " | ".join(["---"] * width) + " |")
+            yield "\n".join(out)
+    else:
+        # 内容コントロール（w:sdt）など、段落や表を包む要素
+        for child in el:
+            yield from _block_lines(child)
+
+
+def _lines(root: etree._Element) -> list[str]:
+    body = root.find(q(W, "body"))
+    container = body if body is not None else root
+    lines: list[str] = []
+    for el in container:
+        lines.extend(_block_lines(el))
+    return lines
+
+
+def _join(lines: list[str]) -> str:
+    return "\n\n".join(ln for ln in lines if ln.strip())
+
+
+def read(pkg: Package) -> Content:
+    content = Content()
+    main = next(
+        (t for typ, t, ext in pkg.rels("").values() if typ.endswith("/officeDocument") and not ext),
+        "word/document.xml",
+    )
+    if not pkg.has(main):
+        raise FormatError(BROKEN)
+    parts = [main]
+    sections: dict[str, list[str]] = {}
+    comments = people = None
+    for typ, target, external in pkg.rels(main).values():
+        kind = typ.rsplit("/", 1)[-1]
+        if external or not pkg.has(target):
+            continue
+        if kind in _PARTS:
+            parts.append(target)
+            lines = _lines(pkg.xml(target))
+            sections.setdefault(_PARTS[kind], []).extend(lines)
+        elif kind == "comments":
+            comments = target
+        elif kind == "people":
+            people = target
+
+    content.body.append(_join(_lines(pkg.xml(main))))
+    for heading, lines in sections.items():
+        content.section(heading, lines)
+
+    tracked = False
+    for name in parts + [n for n in (comments, people) if n]:
+        root = pkg.xml(name)
+        for p in root.iter(P):
+            content.pieces.append(paragraph_piece(p))
+        for instr in root.iter(q(W, "instrText")):
+            # フィールドのコード。ハイパーリンクのURL・メールアドレスが入ることがある
+            content.pieces.append(text_piece(instr))
+            if "@" in (instr.text or "") or "://" in (instr.text or ""):
+                content.extra("フィールド", instr.text or "")
+        for el in root.iter():
+            for attr in _AUTHORS:
+                if el.get(attr) is not None:
+                    content.extra("作成者（コメント・変更履歴）", el.get(attr) or "")
+                    content.pieces.append(text_piece(el, attr))
+            if el.tag in (q(W, "delText"), q(W, "moveFrom")):
+                tracked = True
+    if comments:
+        for comment in pkg.xml(comments).iter(q(W, "comment")):
+            text = " ".join(t for p in comment.iter(P) if (t := paragraph_piece(p).text).strip())
+            content.extra("コメント", text)
+    if tracked:
+        content.notices.append(TRACKED)
+    read_common(pkg, content)
+    return content
+
+
+def after_mask(pkg: Package, content: Content) -> list[str]:
+    # コメント・変更履歴の作成者のイニシャルは、名前から作られるので消す
+    for name in pkg.names:
+        if name.startswith("word/") and name.endswith(".xml"):
+            for el in pkg.xml(name).iter():
+                if el.get(q(W, "initials")):
+                    el.set(q(W, "initials"), "")
+    return []

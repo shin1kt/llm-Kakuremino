@@ -49,6 +49,15 @@ def _matches(
         yield match, entry
 
 
+def restore_edits(text: str, mappings: list[MappingEntry]) -> list[tuple[int, int, str]]:
+    """元に戻せるトークンの位置と、元の語。ファイルの中の文字を書きもどすときに使う。"""
+    return [
+        (match.start(), match.end(), entry.original)
+        for match, entry in _matches(text, mappings)
+        if entry is not None and entry.restorable
+    ]
+
+
 def restore_text(
     text: str, mappings: list[MappingEntry], scale_factor: Decimal | None = None
 ) -> RestoreReport:

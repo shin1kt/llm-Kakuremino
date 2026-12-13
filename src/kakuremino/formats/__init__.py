@@ -8,7 +8,12 @@ from kakuremino.formats.base import ExtractedDoc, FormatError
 
 TEXT_SUFFIXES = frozenset({".txt", ".md"})
 PDF_SUFFIXES = frozenset({".pdf"})
-SUFFIXES = TEXT_SUFFIXES | PDF_SUFFIXES
+OFFICE_SUFFIXES = frozenset({".docx", ".xlsx", ".pptx"})
+SUFFIXES = TEXT_SUFFIXES | PDF_SUFFIXES | OFFICE_SUFFIXES
+
+
+def is_office(name: str) -> bool:
+    return Path(name).suffix.lower() in OFFICE_SUFFIXES
 
 
 def read_document(name: str, data: bytes, pdf: PdfConfig | None = None) -> ExtractedDoc:
@@ -21,4 +26,8 @@ def read_document(name: str, data: bytes, pdf: PdfConfig | None = None) -> Extra
         from kakuremino.formats.pdf import extract
 
         return extract.extract_bytes(data, pdf or PdfConfig())
+    if suffix in OFFICE_SUFFIXES:
+        from kakuremino.formats import office
+
+        return office.extract_bytes(name, data)
     raise FormatError(f"読めるのは {', '.join(sorted(SUFFIXES))} だけです")

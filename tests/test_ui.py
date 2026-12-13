@@ -9,7 +9,7 @@ from kakuremino.config import Config, DetectConfig, OllamaConfig, StoreConfig
 from kakuremino.store.session import SessionInfo
 from kakuremino.ui import launch
 from kakuremino.ui.restore_tab import session_label
-from tests.fixtures import make_fixtures
+from tests.fixtures import make_fixtures, make_office
 
 APP = Path(launch.__file__).with_name("app.py")
 TEXT = "山田商店 sato@example.com 合計1,000円"
@@ -177,3 +177,50 @@ def test_failed_upload_drops_previous_notices(at: AppTest) -> None:
     at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
     at.file_uploader[0].upload("b.pdf", b"%PDF broken", "application/pdf").run()
     assert not any("OCRが必要です" in w.value for w in at.warning)
+
+
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def test_docx_upload_gives_masked_file_and_restores_it(at: AppTest) -> None:
+    from kakuremino.formats.office import extract_bytes
+
+    data = make_office.docx_paragraphs("山田商店の資料", "連絡先 sato@example.com")
+    at.file_uploader[0].upload("a.docx", data, DOCX).run()
+    assert not at.exception
+    assert "山田商店の資料" in (at.text_area(key="input_text").value or "")
+    click(at, "かくす言葉をさがす")
+    click(at, "ミノをかぶせる")
+    buttons = [b for b in at.get("download_button") if "マスク済みファイル" in b.proto.label]
+    assert buttons
+    masked = at.session_state.mask_state.masked_file.data
+    assert "山田商店" not in extract_bytes("m.docx", masked).text
+
+    click(at, "保存せずにつぎへ")
+    at.file_uploader[1].upload("m.docx", masked, DOCX).run()
+    click(at, "ミノを脱がせる")
+    restored = at.session_state.restore_state.restored_file
+    assert restored is not None
+    assert extract_bytes("r.docx", restored[1]).body == extract_bytes("a.docx", data).body
+    assert any("ファイル（.docx）で保存" in b.proto.label for b in at.get("download_button"))
+
+
+def test_masked_file_leak_is_reported(at: AppTest) -> None:
+    data = make_office.docx_paragraphs("担当 山田", "商店 です")
+    at.file_uploader[0].upload("a.docx", data, DOCX).run()
+    click(at, "かくす言葉をさがす")
+    click(at, "ミノをかぶせる")
+    assert any("ファイルは作りませんでした" in e.value for e in at.error)
+
+
+def test_edited_reply_is_restored_as_text(at: AppTest) -> None:
+    detect(at)
+    click(at, "ミノをかぶせる")
+    click(at, "保存せずにつぎへ")
+    data = make_office.docx_paragraphs("[ORG_001] へ")
+    at.file_uploader[1].upload("m.docx", data, DOCX).run()
+    at.text_area(key="reply_text").set_value("[ORG_001] さま").run()
+    assert any("テキストだけをもどします" in c.value for c in at.caption)
+    click(at, "ミノを脱がせる")
+    assert at.session_state.restore_state.restored_file is None
+    assert any(c.value == "山田商店 さま" for c in at.code)

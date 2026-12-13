@@ -1,0 +1,162 @@
+"""Word・Excel・PowerPoint に共通する部分（文書のプロパティ、リンク、図形の文字）。"""
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+from lxml import etree
+
+from kakuremino.formats.office.package import REL_NS, Package
+from kakuremino.formats.office.pieces import Piece, Slot, text_piece
+
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+CP = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+DC = "http://purl.org/dc/elements/1.1/"
+EP = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
+VT = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+CORE_LABELS = {
+    f"{{{DC}}}title": "タイトル",
+    f"{{{DC}}}subject": "件名",
+    f"{{{DC}}}creator": "作成者",
+    f"{{{CP}}}keywords": "キーワード",
+    f"{{{DC}}}description": "説明",
+    f"{{{CP}}}lastModifiedBy": "最終更新者",
+    f"{{{CP}}}category": "分類",
+    f"{{{CP}}}contentStatus": "状態",
+}
+APP_LABELS = {f"{{{EP}}}Company": "会社", f"{{{EP}}}Manager": "管理者"}
+# 人や組織を表すプロパティ。マスクしたファイルでは、検出の結果によらず空にする
+PEOPLE = (f"{{{DC}}}creator", f"{{{CP}}}lastModifiedBy", f"{{{EP}}}Company", f"{{{EP}}}Manager")
+
+EMBEDDED = (
+    "グラフ・埋め込みファイル（ほかのファイルを貼りつけたもの）の中の文字は確かめていません。"
+)
+
+
+def q(ns: str, name: str) -> str:
+    return f"{{{ns}}}{name}"
+
+
+@dataclass
+class Content:
+    """抽出した文字と、書きかえの対象。"""
+
+    body: list[str] = field(default_factory=list)
+    extras: list[str] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
+    pieces: list[Piece] = field(default_factory=list)
+
+    def extra(self, label: str, value: str) -> None:
+        value = " ".join(value.split())
+        item = f"{label}: {value}"
+        if value and item not in self.extras:
+            self.extras.append(item)
+
+    def section(self, heading: str, lines: list[str]) -> None:
+        lines = [ln for ln in dict.fromkeys(lines) if ln.strip()]
+        if lines:
+            self.body.append(f"<!-- {heading} -->")
+            self.body.extend(lines)
+
+
+def drawing_piece(p: etree._Element) -> Piece:
+    """DrawingML の段落（a:p）。run と フィールドの文字を書きかえの対象にする。"""
+    slots = []
+    for child in p:
+        if child.tag in (q(A, "r"), q(A, "fld")):
+            t = child.find(q(A, "t"))
+            if t is not None:
+                slots.append(Slot(t))
+        elif child.tag == q(A, "br"):
+            slots.append(Slot(child, fixed="\n"))
+    return Piece(slots)
+
+
+def drawing_pieces(root: etree._Element) -> Iterator[Piece]:
+    for p in root.iter(q(A, "p")):
+        yield drawing_piece(p)
+
+
+def under(element: etree._Element, tag: str) -> bool:
+    """element が tag の要素の中にあるか。"""
+    parent = element.getparent()
+    while parent is not None:
+        if parent.tag == tag:
+            return True
+        parent = parent.getparent()
+    return False
+
+
+def read_properties(pkg: Package, content: Content) -> None:
+    if pkg.has("docProps/core.xml"):
+        for el in pkg.xml("docProps/core.xml"):
+            if label := CORE_LABELS.get(el.tag):
+                content.extra(label, el.text or "")
+                content.pieces.append(text_piece(el))
+    if pkg.has("docProps/app.xml"):
+        for el in pkg.xml("docProps/app.xml"):
+            if label := APP_LABELS.get(el.tag):
+                content.extra(label, el.text or "")
+                content.pieces.append(text_piece(el))
+    if pkg.has("docProps/custom.xml"):
+        for prop in pkg.xml("docProps/custom.xml"):
+            for value in prop:
+                if value.tag in (q(VT, "lpwstr"), q(VT, "lpstr"), q(VT, "bstr")):
+                    content.extra(
+                        f"ユーザー設定のプロパティ（{prop.get('name', '')}）", value.text or ""
+                    )
+                    content.pieces.append(text_piece(value))
+
+
+def read_links(pkg: Package, content: Content) -> None:
+    """外部へのリンク（ハイパーリンクのURL・メールアドレス、リンクしたファイルの場所）。"""
+    for name in pkg.names:
+        if not name.endswith(".rels"):
+            continue
+        for rel in pkg.xml(name).iter(q(REL_NS, "Relationship")):
+            if rel.get("TargetMode") == "External":
+                content.extra("リンク", rel.get("Target", ""))
+                content.pieces.append(text_piece(rel, "Target"))
+
+
+def read_diagrams(pkg: Package, content: Content) -> None:
+    """SmartArt の文字。drawing*.xml は data*.xml の表示用の写しなので、文字は data から読む。"""
+    lines = []
+    for name in pkg.names:
+        folder, _, base = name.rpartition("/")
+        if not folder.endswith("/diagrams") or not base.endswith(".xml"):
+            continue
+        for piece in drawing_pieces(pkg.xml(name)):
+            content.pieces.append(piece)
+            if base.startswith("data"):
+                lines.append(piece.text)
+    content.section("図（SmartArt）の文字", lines)
+
+
+def check_embedded(pkg: Package, content: Content) -> None:
+    if any("/charts/" in n or "/embeddings/" in n for n in pkg.names):
+        content.notices.append(EMBEDDED)
+
+
+def clear_people(pkg: Package) -> None:
+    """マスクしたファイルから、作成者などの人や組織のプロパティを消す。
+
+    アプリが保存しなおすと作りなおされる、シート名やスライドの題名の一覧（TitlesOfParts）も消す。
+    """
+    for name in ("docProps/core.xml", "docProps/app.xml"):
+        if not pkg.has(name):
+            continue
+        root = pkg.xml(name)
+        for el in list(root):
+            if el.tag in PEOPLE:
+                el.text = ""
+            elif el.tag in (q(EP, "TitlesOfParts"), q(EP, "HeadingPairs")):
+                root.remove(el)
+
+
+def read_common(pkg: Package, content: Content) -> None:
+    read_diagrams(pkg, content)
+    read_properties(pkg, content)
+    read_links(pkg, content)
+    check_embedded(pkg, content)
