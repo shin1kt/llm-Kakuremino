@@ -793,3 +793,71 @@ def test_restore_drops_formula_results() -> None:
     restored, _ = restore_bytes("a.xlsx", cached, MAPPINGS)
     raw = _all_xml(restored)
     assert "[ORG_001]" not in raw and 'fullCalcOnLoad="1"' in raw
+
+
+# --- 4周目のレビューの指摘
+
+
+def test_raw_check_does_not_join_separate_values() -> None:
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace(
+            "</sheetData>",
+            '<row r="9"><c r="A9" t="inlineStr"><is><t>富士山</t></is></c>'
+            '<c r="B9" t="inlineStr"><is><t>田中</t></is></c></row></sheetData>',
+        ),
+    )
+    short = [MappingEntry(token="[PERSON_009]", original="山田", type=T.PERSON)]
+    mask_bytes("a.xlsx", data, short)  # 「富士山」と「田中」の切れ目を「山田」とみなさない
+
+
+def test_escaped_column_names_are_masked() -> None:
+    escaped = fx.PERSON[:2] + "_x000a_" + fx.PERSON[2:]
+    data = _xlsx_with("xl/tables/table1.xml", lambda x: x.replace(fx.PERSON, escaped))
+    assert escaped in _all_xml(data)
+    raw = _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data)
+    assert "_x000a_" not in raw
+    assert 'name="[PERSON_001]"' in raw
+
+
+def test_escaped_names_are_found_by_raw_check() -> None:
+    escaped = fx.PERSON[:2] + "_x000a_" + fx.PERSON[2:]
+    data = _add_part(fx.docx_file(), "word/unknown.xml", f'<x name="{escaped}"/>')
+    with pytest.raises(LeakError):
+        mask_bytes("a.docx", data, MAPPINGS)
+
+
+def test_thumbnail_is_removed() -> None:
+    for name, data in (("a.pptx", fx.pptx_file()), ("a.docx", fx.docx_file())):
+        masked = mask_bytes(name, data, MAPPINGS).data
+        z = zipfile.ZipFile(io.BytesIO(masked))
+        assert "docProps/thumbnail.jpeg" not in z.namelist()
+        assert "thumbnail" not in z.read("_rels/.rels").decode()
+        assert "thumbnail" not in z.read("[Content_Types].xml").decode()
+    Presentation(io.BytesIO(mask_bytes("a.pptx", fx.pptx_file(), MAPPINGS).data))
+
+
+def test_attached_template_is_removed() -> None:
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats'
+        '.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxml'
+        'formats.org/officeDocument/2006/relationships/attachedTemplate" '
+        'Target="file:///C:\\Users\\taro.yamada\\x.dotx" TargetMode="External"/></Relationships>'
+    )
+    data = fx.patch(
+        _add_part(fx.docx_file(), "word/_rels/settings.xml.rels", rels),
+        "word/settings.xml",
+        lambda x: re.sub(
+            r"(<w:settings[^>]*>)", r'\1<w:attachedTemplate r:id="rId1"/>', x, count=1
+        ),
+    )
+    raw = _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+    assert "taro.yamada" not in raw and "attachedTemplate" not in raw
+    Document(io.BytesIO(mask_bytes("a.docx", data, MAPPINGS).data))
+
+
+def test_raw_check_reads_comments_and_cdata() -> None:
+    for xml in (f"<x><!-- 担当: {fx.PERSON} --></x>", f"<x><![CDATA[{fx.PERSON}]]></x>"):
+        data = _add_part(fx.docx_file(), "word/unknown.xml", xml)
+        with pytest.raises(LeakError):
+            mask_bytes("a.docx", data, MAPPINGS)

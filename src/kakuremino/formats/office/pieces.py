@@ -20,6 +20,7 @@ XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 # 置き換えた文字をエスケープするときに、そのまま残す文字（URL の区切り）
 _URL_SAFE = ":/?#[]@!$&'()*+,;=~-._"
 _ESCAPES = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+X_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
 
 Edit = tuple[int, int, str]
 
@@ -51,6 +52,8 @@ class Slot:
     index: int = 0
     # URL のように %エスケープした値。もどした文字で語をさがし、書くときにエスケープしなおす
     url: bool = False
+    # Excel の「_x000a_」のような制御文字のエスケープ
+    x_escaped: bool = False
 
     @property
     def text(self) -> str:
@@ -60,6 +63,8 @@ class Slot:
             return self.segments.parts[self.index]
         if self.attr is not None:
             value = self.element.get(self.attr) or ""
+            if self.x_escaped:
+                return X_ESCAPE.sub(lambda m: chr(int(m[1], 16)), value)
             return "".join(c for c, _ in url_units(value)) if self.url else value
         return self.element.text or ""
 
@@ -70,6 +75,8 @@ class Slot:
             self.segments.set(self.index, value)
         elif self.attr is not None:
             old = self.element.get(self.attr) or ""
+            if self.x_escaped:
+                value = re.sub(r"[\x00-\x1f]", lambda m: f"_x{ord(m[0]):04x}_", value)
             self.element.set(self.attr, _requote(old, value) if self.url else value)
         else:
             self.element.text = value

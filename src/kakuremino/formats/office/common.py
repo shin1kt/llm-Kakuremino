@@ -189,6 +189,8 @@ def clear_people(pkg: Package) -> None:
                 el.text = ""
             elif el.tag in _DROPPED:
                 root.remove(el)
+    _drop_thumbnail(pkg)
+    _drop_attached_template(pkg)
     # コメントの作成者のアカウント（「S::taro@example.com::…」のような ID）
     for name in pkg.names:
         if name.rsplit("/", 1)[-1] in _PEOPLE_PARTS or name.startswith("xl/persons/"):
@@ -199,6 +201,46 @@ def clear_people(pkg: Package) -> None:
 
 
 _PEOPLE_PARTS = ("people.xml", "authors.xml", "commentAuthors.xml")
+_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+
+
+def _drop_relationships(pkg: Package, rels_part: str, kind: str) -> list[str]:
+    """種類が kind の関係を消し、参照先（内部のもの）を返す。"""
+    if not pkg.has(rels_part):
+        return []
+    root = pkg.xml(rels_part)
+    targets = []
+    for rel in list(root):
+        if rel.get("Type", "").endswith(kind):
+            if rel.get("TargetMode") != "External":
+                targets.append(rel.get("Target", ""))
+            root.remove(rel)
+    return targets
+
+
+def _drop_thumbnail(pkg: Package) -> None:
+    """縮小画像（1枚目のスライドや1ページ目の絵）を消す。名前などがそのまま読めるため。"""
+    for target in _drop_relationships(pkg, "_rels/.rels", "/thumbnail"):
+        name = target.lstrip("/")
+        pkg.remove(name)
+        if pkg.has("[Content_Types].xml"):
+            types = pkg.xml("[Content_Types].xml")
+            for override in list(types.iter(q(_CT, "Override"))):
+                if override.get("PartName", "").lstrip("/") == name:
+                    types.remove(override)
+
+
+def _drop_attached_template(pkg: Package) -> None:
+    """Word に添付したテンプレートの場所（ユーザー名を含むフォルダ）を消す。"""
+    if not pkg.has("word/settings.xml"):
+        return
+    _drop_relationships(pkg, "word/_rels/settings.xml.rels", "/attachedTemplate")
+    settings = pkg.xml("word/settings.xml")
+    for el in list(settings):
+        if isinstance(el.tag, str) and etree.QName(el).localname == "attachedTemplate":
+            settings.remove(el)
+
+
 # マスクしたファイルから消すもの。シート名・スライドの題名の一覧、リンク先の一覧、
 # リンクの基準の場所、テンプレートの名前（アプリが保存しなおすと作りなおされる）
 _DROPPED = tuple(

@@ -213,7 +213,8 @@ def _read_other(pkg: Package, content: Content, book: Book) -> None:
         table = pkg.xml(name)
         names = tuple(n for n in (table.get("name"), table.get("displayName")) if n)
         for col in table.iter(q(S, "tableColumn")):
-            content.pieces.append(text_piece(col, "name"))
+            # 見出しに改行があると、列名には「_x000a_」の形で入る
+            content.pieces.append(Piece([Slot(col, "name", x_escaped=True)]))
             book.columns.append((names, col, col.get("name", "")))
         _read_filters(table, content)
     # ピボットテーブルの項目名

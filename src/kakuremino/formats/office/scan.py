@@ -16,6 +16,11 @@ from kakuremino.normalize import find_word, normalize
 # 文字として調べる部品（XML のほか、はめこんだ HTML など）
 _TEXT_PARTS = (".xml", ".rels", ".vml", ".htm", ".html", ".mht", ".txt")
 _TEXT = re.compile(r">([^<]+)<")
+_HIDDEN = re.compile(r"<!--(.*?)-->|<!\[CDATA\[(.*?)\]\]>", re.S)
+# Excel の制御文字のエスケープ（改行は「_x000a_」）
+_X_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
+# 値どうしをつなぐ文字。語の途中の空白とみなされないので、別々の値にまたがって語ができない
+_SEPARATOR = "\x00"
 _ATTR = re.compile(r'=\s*"([^"]*)"|=\s*\'([^\']*)\'')
 
 
@@ -25,13 +30,20 @@ def _has_letters(word: str) -> bool:
 
 
 def _values(xml: str) -> list[str]:
-    values = [m[1] for m in _TEXT.finditer(xml)]
+    # XML のコメントと CDATA の中も調べる
+    values = [m[1] if m[1] is not None else m[2] for m in _HIDDEN.finditer(xml)]
+    values += [m[1] for m in _TEXT.finditer(_HIDDEN.sub("><", xml))]
     for m in _ATTR.finditer(xml):
         value = m[1] if m[1] is not None else m[2]
         values.append(value)
         if "%" in value:
             values.append("".join(c for c, _ in url_units(value)))
-    return [html.unescape(v) for v in values if v.strip()]
+    out = []
+    for value in (html.unescape(v) for v in values if v.strip()):
+        out.append(value)
+        if "_x" in value:
+            out.append(_X_ESCAPE.sub(lambda m: chr(int(m[1], 16)), value))
+    return out
 
 
 def find_raw_leaks(pkg: Package, mappings: list[MappingEntry]) -> dict[str, list[str]]:
@@ -49,7 +61,7 @@ def find_raw_leaks(pkg: Package, mappings: list[MappingEntry]) -> dict[str, list
         xml = pkg.read(name).decode("utf-8", "replace")
         for token in sorted(set(m.token for m in mappings), key=len, reverse=True):
             xml = xml.replace(token, "\x00")
-        norm = normalize("\n".join(_values(xml)))
+        norm = normalize(_SEPARATOR.join(_values(xml)))
         tokens = [t for t, w in words if any(find_word(norm, w))]
         if tokens:
             found[name] = list(dict.fromkeys(tokens))
