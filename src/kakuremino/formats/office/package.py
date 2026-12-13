@@ -9,6 +9,7 @@ import io
 import posixpath
 import re
 import zipfile
+import zlib
 from collections.abc import Iterator
 
 from lxml import etree
@@ -72,7 +73,15 @@ class Package:
     def read(self, name: str) -> bytes:
         try:
             return self._zip.read(self._infos[name])
-        except (zipfile.BadZipFile, OSError, ValueError, KeyError, EOFError) as e:
+        except (
+            zipfile.BadZipFile,
+            OSError,
+            ValueError,
+            KeyError,
+            EOFError,
+            zlib.error,
+            NotImplementedError,
+        ) as e:
             raise FormatError(BROKEN) from e
 
     def xml(self, name: str) -> etree._Element:

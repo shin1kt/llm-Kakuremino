@@ -30,6 +30,8 @@ class MaskState:
     file_data: bytes | None = None
     masked_file: MaskedFile | None = None
     file_error: str = ""
+    # 文章を書きかえたため、マスク済みファイルを作らなかった
+    file_skipped: bool = False
     result: MaskResult | None = None
     # 「ミノをかぶせる」のたびに作り、保存するまではここにだけある
     session: Session | None = None

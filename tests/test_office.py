@@ -1,7 +1,9 @@
 import io
 import re
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from docx import Document
@@ -317,3 +319,136 @@ def test_handler_works_with_paths(tmp_path: Path) -> None:
     report = handler.apply_restore(masked, MAPPINGS, restored)
     assert report.restored > 0
     assert handler.extract_text(restored).body == handler.extract_text(src).body
+
+
+# --- 1周目のレビューの指摘
+
+
+def _xlsx_with(part: str, change: Callable[[str], str]) -> bytes:
+    return fx.patch(fx.xlsx_file(), part, change)
+
+
+def test_account_ids_are_cleared() -> None:
+    people = (
+        '<w15:people xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">'
+        f'<w15:person w15:author="{fx.REVIEWER}"><w15:presenceInfo w15:providerId="AD" '
+        'w15:userId="S::watanabe@corp.example::1"/></w15:person></w15:people>'
+    )
+    data = _add_part(fx.docx_file(), "word/people.xml", people)
+    raw = _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+    assert "watanabe@corp.example" not in raw
+    assert fx.REVIEWER not in raw
+
+
+def test_excel_local_path_and_user_are_removed() -> None:
+    abs_path = (
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/'
+        '2006"><mc:Choice Requires="x15"><x15ac:absPath xmlns:x15ac="http://schemas.microsoft.com'
+        '/office/spreadsheetml/2010/11/ac" url="C:\\Users\\yamada\\顧客\\"/></mc:Choice>'
+        "</mc:AlternateContent>"
+    )
+    data = _xlsx_with(
+        "xl/workbook.xml",
+        lambda x: re.sub(
+            r"(<workbook[^>]*>)",
+            lambda m: m[1] + '<fileSharing userName="yamada"/>' + abs_path,
+            x,
+            count=1,
+        ),
+    )
+    raw = _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data)
+    assert "Users" not in raw and "yamada" not in raw
+    load_workbook(io.BytesIO(mask_bytes("a.xlsx", data, MAPPINGS).data))
+
+
+def test_simple_field_codes_are_masked() -> None:
+    field = (
+        f'<w:p><w:fldSimple w:instr=" HYPERLINK &quot;mailto:{fx.EMAIL}&quot; ">'
+        "<w:r><w:t>連絡先</w:t></w:r></w:fldSimple></w:p>"
+    )
+    data = fx.patch(
+        fx.docx_paragraphs("a"),
+        "word/document.xml",
+        lambda x: x.replace("<w:sectPr", field + "<w:sectPr", 1),
+    )
+    assert f"mailto:{fx.EMAIL}" in "\n".join(extract_bytes("a.docx", data).extras)
+    assert fx.EMAIL not in _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+
+
+def test_alt_text_is_extracted_and_masked() -> None:
+    prs = Presentation(io.BytesIO(fx.pptx_file()))
+    shape = prs.slides[0].shapes[1]
+    shape._element.nvSpPr.cNvPr.set("descr", f"{fx.NOTE}の写真")
+    shape._element.nvSpPr.cNvPr.set("name", f"{fx.NOTE}の枠")
+    buf = io.BytesIO()
+    prs.save(buf)
+    extras = "\n".join(extract_bytes("a.pptx", buf.getvalue()).extras)
+    assert f"代替テキスト: {fx.NOTE}の写真" in extras
+    assert f"図形の名前: {fx.NOTE}の枠" in extras
+    assert "TextBox" not in extras  # 自動の名前は出さない
+    assert fx.NOTE not in _all_xml(mask_bytes("a.pptx", buf.getvalue(), MAPPINGS).data)
+
+
+def test_internal_hyperlinks_follow_renamed_sheets() -> None:
+    link = f'<hyperlinks><hyperlink ref="A1" location="\'{fx.PERSON}\'!A1"/></hyperlinks>'
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml", lambda x: x.replace("<pageMargins", link + "<pageMargins", 1)
+    )
+    masked = mask_bytes("a.xlsx", data, MAPPINGS).data
+    assert "location=\"'［PERSON_001］'!A1\"" in _all_xml(masked)
+    restored, _ = restore_bytes("a.xlsx", masked, MAPPINGS)
+    assert f"location=\"'{fx.PERSON}'!A1\"" in _all_xml(restored)
+
+
+def test_spilled_array_results_are_masked() -> None:
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace(
+            "</sheetData>",
+            f'<row r="9"><c r="A9" t="str"><v>{fx.ORG}</v></c></row></sheetData>',
+        ),
+    )
+    assert f"A9: {fx.ORG}" in extract_bytes("a.xlsx", data).body
+    raw = re.sub(r"<f>.*?</f>", "", _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data))
+    assert fx.ORG not in raw
+
+
+def test_percent_encoded_links_are_decoded() -> None:
+    url = "https://example.com/" + quote(f"{fx.ORG}/資料") + "/"
+    doc = Document()
+    fx_paragraph = doc.add_paragraph("リンク: ")
+    fx._add_hyperlink(fx_paragraph, url, "資料")
+    buf = io.BytesIO()
+    doc.save(buf)
+    assert f"https://example.com/{fx.ORG}/資料/" in "\n".join(
+        extract_bytes("a.docx", buf.getvalue()).extras
+    )
+    masked = mask_bytes("a.docx", buf.getvalue(), MAPPINGS).data
+    raw = _all_xml(masked)
+    assert quote(fx.ORG) not in raw
+    assert "https://example.com/[ORG_001]/" + quote("資料") + "/" in raw
+
+
+def test_unreadable_parts_are_reported_as_broken() -> None:
+    src = zipfile.ZipFile(io.BytesIO(fx.docx_paragraphs("a")))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as out:
+        for info in src.infolist():
+            out.writestr(info, src.read(info))
+        out.writestr("word/media/image1.png", b"x" * 1000)
+    data = bytearray(buf.getvalue())
+    # 最後に入れた部品の圧縮データを壊す（読むのは保存するときだけ）
+    pos = data.rfind(b"word/media/image1.png", 0, data.find(b"PK\x01\x02")) + 21
+    data[pos : pos + 8] = b"\xff" * 8
+    with pytest.raises(FormatError, match=BROKEN):
+        mask_bytes("a.docx", bytes(data), MAPPINGS)
+
+
+def _add_part(data: bytes, name: str, xml: str) -> bytes:
+    src = zipfile.ZipFile(io.BytesIO(data))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as out:
+        for info in src.infolist():
+            out.writestr(info, src.read(info))
+        out.writestr(name, xml)
+    return buf.getvalue()

@@ -8,6 +8,7 @@ Word や PowerPoint の段落は、太字・色などの書式ごとに run に�
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from urllib.parse import quote, unquote
 
 from lxml import etree
 
@@ -15,6 +16,8 @@ from kakuremino.models import MappingEntry
 from kakuremino.normalize import normalize, word_pattern
 
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+# エスケープしなおすときに、そのまま残す文字（URL の区切りと、すでにエスケープした「%」）
+_URL_SAFE = ":/?#[]@!$&'()*+,;=%~-._"
 
 Edit = tuple[int, int, str]
 
@@ -44,6 +47,8 @@ class Slot:
     # 要素の文字の一部だけを受けもつとき
     segments: Segments | None = None
     index: int = 0
+    # URL のように %エスケープした値。もどした文字で語をさがし、書くときにエスケープしなおす
+    url: bool = False
 
     @property
     def text(self) -> str:
@@ -52,7 +57,8 @@ class Slot:
         if self.segments is not None:
             return self.segments.parts[self.index]
         if self.attr is not None:
-            return self.element.get(self.attr) or ""
+            value = self.element.get(self.attr) or ""
+            return unquote(value) if self.url else value
         return self.element.text or ""
 
     @text.setter
@@ -61,7 +67,7 @@ class Slot:
         if self.segments is not None:
             self.segments.set(self.index, value)
         elif self.attr is not None:
-            self.element.set(self.attr, value)
+            self.element.set(self.attr, quote(value, safe=_URL_SAFE) if self.url else value)
         else:
             self.element.text = value
             if self.preserve:

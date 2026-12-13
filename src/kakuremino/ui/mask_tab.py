@@ -83,6 +83,22 @@ def _loaded_doc(text: str) -> ExtractedDoc | None:
     return doc if lines and len(lines & now) * 2 >= len(lines) else None
 
 
+def _office_file(text: str) -> bytes | None:
+    """読みこんだ Office ファイル。読んだあとで文章を書きかえていたら None。
+
+    書きかえた文章で検出すると、消した段落などが検出されないまま、元のファイルに残るため。
+    """
+    doc = st.session_state.get("input_doc")
+    data = st.session_state.get("input_bytes")
+    if not isinstance(doc, ExtractedDoc) or not isinstance(data, bytes):
+        return None
+    return data if _same(doc.text, text) else None
+
+
+def _same(a: str, b: str) -> bool:
+    return a.replace("\r\n", "\n").strip() == b.replace("\r\n", "\n").strip()
+
+
 def _extras_start(text: str) -> int | None:
     """本文以外の情報が始まる位置（見出しの行）。"""
     pos = text.rfind(f"\n{EXTRAS_HEADING}\n")
@@ -109,6 +125,10 @@ def _render_input(config: Config) -> None:
         if doc := _loaded_doc(text):
             for notice in doc.notices:
                 st.warning(notice, icon="⚠️")
+            if st.session_state.get("input_bytes") and _office_file(text) is None:
+                st.caption(
+                    "文章を書きかえたので、マスク済みファイルは作りません（テキストだけをマスクします）。"
+                )
         if st.button("かくす言葉をさがす", type="primary", disabled=not text.strip()):
             name = st.session_state.get("input_file", "")
             _detect(text, name, config)
@@ -132,7 +152,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
     same = old.text == text
     manual = [s for s in old.spans if same and s.source is Source.MANUAL]
     doc = _loaded_doc(text)
-    data = st.session_state.get("input_bytes") if doc else None
+    data = _office_file(text)
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,
@@ -143,6 +163,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
         notices=doc.notices if doc else [],
         extras_start=_extras_start(text),
         file_data=data if is_office(file_name) else None,
+        file_skipped=bool(st.session_state.get("input_bytes")) and data is None,
     )
     st.rerun()
 
@@ -318,6 +339,8 @@ def _render_result(config: Config) -> None:
     if ms.file_data is not None:
         with main, components.card("mask9"):
             _file_download(ms)
+    elif ms.file_skipped:
+        main.caption("読みこんだあとで文章を書きかえたので、マスク済みファイルは作っていません。")
     with side:
         with components.card("mask7"):
             _save_form(config)

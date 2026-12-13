@@ -13,6 +13,7 @@ from kakuremino.formats.office.pieces import Piece, Slot, coded_piece, text_piec
 S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 TC = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"
+X15AC = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"
 
 # ヘッダー・フッターの書式コード（&L・&"フォント名"・&12 など）
 HEADER_CODE = re.compile(r'&(?:"[^"]*"|\d+|K[0-9A-Fa-f]{6}|K\d\d[+-]\d{3}|.)', re.S)
@@ -80,8 +81,6 @@ def read(pkg: Package) -> tuple[Content, Book]:
             for person in pkg.xml(target).iter(q(TC, "person")):
                 content.extra("コメントの作成者", person.get("displayName", ""))
                 content.pieces.append(text_piece(person, "displayName"))
-                if person.get("userId"):
-                    content.pieces.append(text_piece(person, "userId"))
 
     for sheet in pkg.xml(workbook).iter(q(S, "sheet")):
         name = sheet.get("name", "")
@@ -121,6 +120,9 @@ def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, b
                 piece = text_piece(v)
                 content.pieces.append(piece)
                 book.numbers.append((c, piece))
+            elif kind == "str" and f is None:
+                # 配列数式の結果が入ったセル（数式は左上のセルにだけある）
+                content.pieces.append(text_piece(v))
         if value.strip():
             lines.append(f"{ref}: {' '.join(value.split())}")
     for hf in root.iter(q(S, "headerFooter")):
@@ -209,6 +211,11 @@ def _rename_references(pkg: Package, book: Book, renames: dict[str, str]) -> Non
     for el in formulas:
         if el.text:
             el.text = fix(el.text)
+    # シートの中のリンク（「目次」シートから各シートへのリンクなど）
+    for root in book.sheets.values():
+        for link in root.iter(q(S, "hyperlink")):
+            if location := link.get("location"):
+                link.set("location", fix(location))
     for name in pkg.xml_parts("xl/pivotCache/pivotCacheDefinition"):
         for src in pkg.xml(name).iter(q(S, "worksheetSource")):
             if src.get("sheet") in renames:
@@ -288,9 +295,24 @@ def _drop_caches(pkg: Package, book: Book) -> list[str]:
             if parent is not None:
                 parent.remove(rph)
     _recalculate_on_load(pkg.xml(book.workbook))
+    _drop_local_info(pkg.xml(book.workbook))
     for name in pkg.xml_parts("xl/pivotCache/pivotCacheDefinition"):
         pkg.xml(name).set("refreshOnLoad", "1")
     return [FORMULA_TEXT.format(n=literals)] if literals else []
+
+
+def _drop_local_info(workbook: etree._Element) -> None:
+    """保存した PC のフォルダの場所（ユーザー名を含む）と、共有の設定のユーザー名を消す。"""
+    for path in list(workbook.iter(q(X15AC, "absPath"))):
+        node = path
+        # mc:AlternateContent に包まれているので、包みごと消す
+        while (parent := node.getparent()) is not None and parent is not workbook:
+            node = parent
+        if node.getparent() is workbook:
+            workbook.remove(node)
+    for sharing in workbook.iter(q(S, "fileSharing")):
+        if sharing.get("userName") is not None:
+            sharing.set("userName", "")
 
 
 # workbook.xml の子要素の順番（calcPr はこれらのあと）

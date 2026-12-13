@@ -4,6 +4,8 @@
 行う（§8.1）。同じ語は、検出された場所にかぎらずファイルのどこにあっても置き換える。
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -50,23 +52,29 @@ class _Opened:
     book: xlsx.Book | None = None
 
 
+@contextmanager
+def _broken_as_format_error() -> Iterator[None]:
+    """形の崩れたファイルで、想定していない例外が起きたら「読めません」にする。"""
+    try:
+        yield
+    except FormatError:
+        raise
+    except Exception as e:
+        raise FormatError(BROKEN) from e
+
+
 def _open(name: str, data: bytes) -> _Opened:
     suffix = Path(name).suffix.lower()
     if suffix not in SUFFIXES:
         raise FormatError(f"読めるのは {', '.join(sorted(SUFFIXES))} だけです")
-    pkg = Package(data)
-    try:
+    with _broken_as_format_error():
+        pkg = Package(data)
         if suffix == ".docx":
             return _Opened(suffix, pkg, docx.read(pkg))
         if suffix == ".pptx":
             return _Opened(suffix, pkg, pptx.read(pkg))
         content, book = xlsx.read(pkg)
         return _Opened(suffix, pkg, content, book)
-    except FormatError:
-        raise
-    except Exception as e:
-        # 形の崩れたファイルで、想定していない例外が起きたとき
-        raise FormatError(BROKEN) from e
 
 
 def _document(opened: _Opened) -> ExtractedDoc:
@@ -92,14 +100,15 @@ def _after_edit(opened: _Opened, masking: bool) -> list[str]:
 def mask_bytes(name: str, data: bytes, mappings: list[MappingEntry]) -> MaskedFile:
     """元の語をトークンに置き換えたファイルを作る。元の語が残ったら LeakError。"""
     opened = _open(name, data)
-    changed = apply_all(opened.content.pieces, Masker(mappings).edits)
-    notices = _after_edit(opened, masking=True)
-    clear_people(opened.pkg)
-    if opened.suffix == ".docx":
-        docx.after_mask(opened.pkg, opened.content)
-    elif opened.suffix == ".pptx":
-        pptx.after_mask(opened.pkg)
-    out = opened.pkg.save()
+    with _broken_as_format_error():
+        changed = apply_all(opened.content.pieces, Masker(mappings).edits)
+        notices = _after_edit(opened, masking=True)
+        clear_people(opened.pkg)
+        if opened.suffix == ".docx":
+            docx.after_mask(opened.pkg, opened.content)
+        elif opened.suffix == ".pptx":
+            pptx.after_mask(opened.pkg)
+        out = opened.pkg.save()
 
     # 書き出したファイルを読みなおして、元の語が残っていないか確かめる（§9.3）
     check = extract_bytes(name, out)
@@ -115,10 +124,12 @@ def restore_bytes(
     """トークンを元の語にもどしたファイルと、復元のレポート（ファイルの文字全体のもの）。"""
     opened = _open(name, data)
     report = restore_text(_document(opened).text, mappings, scale_factor)
-    changed = apply_all(opened.content.pieces, lambda text: restore_edits(text, mappings))
-    _after_edit(opened, masking=False)
+    with _broken_as_format_error():
+        changed = apply_all(opened.content.pieces, lambda text: restore_edits(text, mappings))
+        _after_edit(opened, masking=False)
+        out = opened.pkg.save()
     log.event("office_restore", changed=len(changed))
-    return opened.pkg.save(), report
+    return out, report
 
 
 class OfficeHandler:

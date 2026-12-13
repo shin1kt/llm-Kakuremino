@@ -124,6 +124,8 @@ def read(pkg: Package) -> Content:
         elif kind == "people":
             people = target
 
+    if people is None and pkg.has("word/people.xml"):
+        people = "word/people.xml"
     content.body.append(_join(_lines(pkg.xml(main))))
     for heading, lines in sections.items():
         content.section(heading, lines)
@@ -133,11 +135,13 @@ def read(pkg: Package) -> Content:
         root = pkg.xml(name)
         for p in root.iter(P):
             content.pieces.append(paragraph_piece(p))
-        for instr in root.iter(q(W, "instrText")):
-            # フィールドのコード。ハイパーリンクのURL・メールアドレスが入ることがある
-            content.pieces.append(text_piece(instr))
-            if "@" in (instr.text or "") or "://" in (instr.text or ""):
-                content.extra("フィールド", instr.text or "")
+        # フィールドのコード。ハイパーリンクのURL・メールアドレスが入ることがある
+        codes = [text_piece(el) for el in root.iter(q(W, "instrText"))]
+        codes += [text_piece(el, q(W, "instr")) for el in root.iter(q(W, "fldSimple"))]
+        for code in codes:
+            content.pieces.append(code)
+            if "@" in code.text or "://" in code.text:
+                content.extra("フィールド", code.text)
         for el in root.iter():
             for attr in _AUTHORS:
                 if el.get(attr) is not None:

@@ -224,3 +224,15 @@ def test_edited_reply_is_restored_as_text(at: AppTest) -> None:
     click(at, "ミノを脱がせる")
     assert at.session_state.restore_state.restored_file is None
     assert any(c.value == "山田商店 さま" for c in at.code)
+
+
+def test_edited_upload_gives_no_masked_file(at: AppTest) -> None:
+    data = make_office.docx_paragraphs("山田商店の資料", "消す段落")
+    at.file_uploader[0].upload("a.docx", data, DOCX).run()
+    text = at.text_area(key="input_text").value or ""
+    at.text_area(key="input_text").set_value(text.replace("消す段落", "")).run()
+    assert any("マスク済みファイルは作りません" in c.value for c in at.caption)
+    click(at, "かくす言葉をさがす")
+    click(at, "ミノをかぶせる")
+    assert at.session_state.mask_state.masked_file is None
+    assert not [b for b in at.get("download_button") if "マスク済みファイル" in b.proto.label]

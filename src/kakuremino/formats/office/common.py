@@ -1,5 +1,6 @@
 """Word・Excel・PowerPoint に共通する部分（文書のプロパティ、リンク、図形の文字）。"""
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
@@ -116,8 +117,35 @@ def read_links(pkg: Package, content: Content) -> None:
             continue
         for rel in pkg.xml(name).iter(q(REL_NS, "Relationship")):
             if rel.get("TargetMode") == "External":
-                content.extra("リンク", rel.get("Target", ""))
-                content.pieces.append(text_piece(rel, "Target"))
+                # 日本語のフォルダ名などは %エスケープされているので、もどしてから検出する
+                piece = Piece([Slot(rel, "Target", url="%" in rel.get("Target", ""))])
+                content.extra("リンク", piece.text)
+                content.pieces.append(piece)
+
+
+# 図形・画像の名前と代替テキスト。「図 1」「Picture 2」のような自動の名前は本文以外の情報に出さない
+_SHAPE_PROPS = ("cNvPr", "docPr")
+_AUTO_NAME = re.compile(r".*\s\d+")
+
+
+def read_shape_names(pkg: Package, content: Content) -> None:
+    for name in pkg.names:
+        if not name.endswith(".xml") or not name.startswith(("word/", "ppt/", "xl/drawings/")):
+            continue
+        for el in pkg.xml(name).iter():
+            if not isinstance(el.tag, str) or etree.QName(el).localname not in _SHAPE_PROPS:
+                continue
+            for attr, label in (
+                ("descr", "代替テキスト"),
+                ("title", "代替テキスト"),
+                ("name", "図形の名前"),
+            ):
+                value = el.get(attr)
+                if not value:
+                    continue
+                content.pieces.append(text_piece(el, attr))
+                if attr != "name" or not _AUTO_NAME.fullmatch(value):
+                    content.extra(label, value)
 
 
 def read_diagrams(pkg: Package, content: Content) -> None:
@@ -153,10 +181,21 @@ def clear_people(pkg: Package) -> None:
                 el.text = ""
             elif el.tag in (q(EP, "TitlesOfParts"), q(EP, "HeadingPairs")):
                 root.remove(el)
+    # コメントの作成者のアカウント（「S::taro@example.com::…」のような ID）
+    for name in pkg.names:
+        if name.rsplit("/", 1)[-1] in _PEOPLE_PARTS or name.startswith("xl/persons/"):
+            for el in pkg.xml(name).iter():
+                for attr in list(el.attrib):
+                    if etree.QName(attr).localname in ("userId", "providerId"):
+                        el.set(attr, "")
+
+
+_PEOPLE_PARTS = ("people.xml", "authors.xml", "commentAuthors.xml")
 
 
 def read_common(pkg: Package, content: Content) -> None:
     read_diagrams(pkg, content)
+    read_shape_names(pkg, content)
     read_properties(pkg, content)
     read_links(pkg, content)
     check_embedded(pkg, content)

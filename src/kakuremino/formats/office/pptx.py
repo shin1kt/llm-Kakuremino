@@ -139,9 +139,8 @@ def _read_comments(root: etree._Element, content: Content) -> None:
 def _read_authors(root: etree._Element, content: Content) -> None:
     for author in [*root.iter(q(PML, "cmAuthor")), *root.iter(q(P188, "author"))]:
         content.extra("コメントの作成者", author.get("name", ""))
-        for attr in ("name", "userId"):
-            if author.get(attr) is not None:
-                content.pieces.append(text_piece(author, attr))
+        if author.get("name") is not None:
+            content.pieces.append(text_piece(author, "name"))
 
 
 def after_mask(pkg: Package) -> None:
