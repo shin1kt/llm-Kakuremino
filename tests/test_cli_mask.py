@@ -5,6 +5,7 @@ import pytest
 from typer.testing import CliRunner, Result
 
 from kakuremino.cli import app
+from tests.fixtures import make_fixtures
 
 runner = CliRunner()
 TEXT = "山田商店\r\nsato@example.com 03-1234-5678 1,000円\r\n"
@@ -129,9 +130,41 @@ def test_bad_options(work: Path, args: list[str]) -> None:
     assert (work / "in.md").read_bytes() == TEXT.encode()
 
 
-def test_unsupported_file(work: Path) -> None:
-    (work / "in.pdf").touch()
-    result = run(work, "mask", str(work / "in.pdf"), "--out", str(work / "o"), "--yes")
+@pytest.mark.parametrize("name", ["in.docx", "in.pdf"])
+def test_unsupported_or_broken_file(work: Path, name: str) -> None:
+    (work / name).touch()
+    result = run(work, "mask", str(work / name), "--out", str(work / "o"), "--yes")
+    assert result.exit_code == 2
+
+
+def test_mask_pdf(work: Path) -> None:
+    (work / "in.pdf").write_bytes(make_fixtures.with_extras())
+    (work / "d.csv").write_text(f"{make_fixtures.META_AUTHOR},PERSON\n", encoding="utf-8")
+    result = run(
+        work,
+        "mask",
+        str(work / "in.pdf"),
+        "--out",
+        str(work / "out.md"),
+        "--session-pass-env",
+        "KP",
+        "--no-llm",
+        "--yes",
+    )
+    assert result.exit_code == 0, result.output
+    assert "添付ファイルが1件" in result.output
+    assert "人の目でもよく確かめてください" in result.output.replace("\n", "")
+    out = (work / "out.md").read_text(encoding="utf-8")
+    assert "<!-- page 1 -->" in out
+    assert "作成者: [PERSON_001]" in out
+    assert make_fixtures.META_AUTHOR not in out
+
+
+def test_restore_rejects_pdf(work: Path) -> None:
+    (work / "in.pdf").write_bytes(make_fixtures.one_column())
+    result = run(
+        work, "restore", str(work / "in.pdf"), "--session", "x", "--out", str(work / "o.md")
+    )
     assert result.exit_code == 2
 
 

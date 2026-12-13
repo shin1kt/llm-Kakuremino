@@ -157,25 +157,33 @@ def review_text(
     spans: list[Span],
     on_toggle: Callable[[str], None],
     on_add: Callable[[str], None],
+    *,
+    start: int = 0,
+    end: int | None = None,
+    name: str = "review_text",
 ) -> None:
-    """検出した語に色を付けた本文。クリックで ON/OFF、文字の選択で追加できる。"""
+    """検出した語に色を付けた本文。クリックで ON/OFF、文字の選択で追加できる。
+
+    start と end を渡すと、本文のその範囲だけを表示する。
+    """
+    end = len(text) if end is None else end
     segments: list[dict[str, Any]] = []
     # 原文の語をキーとして往復させると 正規化の違いで崩れるので、番号で受け渡す
     keys: list[str] = []
-    pos = 0
+    pos = start
     for s in spans:
+        if not start <= s.start < end:
+            continue
         segments.append({"text": text[pos : s.start]})
         keys.append(word_key(s.text))
-        segment: dict[str, Any] = {"text": s.text, "key": str(len(keys))}
+        segment: dict[str, Any] = {"text": text[s.start : min(s.end, end)], "key": str(len(keys))}
         if s.enabled:
             segment["bg"], segment["fg"] = COLORS[s.type]
         else:
             segment |= {"cls": "off", "title": "OFFにした語"}
         segments.append(segment)
-        pos = s.end
-    segments.append({"text": text[pos:]})
-
-    name = "review_text"
+        pos = min(s.end, end)
+    segments.append({"text": text[pos:end]})
 
     def toggled() -> None:
         value = st.session_state[name].toggle

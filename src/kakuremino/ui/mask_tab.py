@@ -6,7 +6,9 @@ from kakuremino import workflow
 from kakuremino.config import Config
 from kakuremino.detect import detect_all, find_everywhere
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
-from kakuremino.files import DecodeError, decode_text
+from kakuremino.files import DecodeError
+from kakuremino.formats import SUFFIXES, read_document
+from kakuremino.formats.base import EXTRAS_HEADING, ExtractedDoc, FormatError
 from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS, EntityType, Source
 from kakuremino.normalize import word_key, word_pattern
@@ -49,15 +51,40 @@ def _settings_panel(config: Config) -> None:
         components.pills(components.LEGEND)
 
 
-def _load_upload() -> None:
+def _load_upload(config: Config) -> None:
     upload = st.session_state.upload
     if upload is None:
+        st.session_state.input_doc = None
         return
     try:
-        st.session_state.input_text = decode_text(upload.getvalue())
-        st.session_state.input_file = upload.name
-    except DecodeError as e:
+        doc = read_document(upload.name, upload.getvalue(), config.pdf)
+    except FormatError as e:
         st.session_state.upload_error = str(e)
+        st.session_state.input_doc = None
+        return
+    st.session_state.input_text = doc.text
+    st.session_state.input_file = upload.name
+    st.session_state.input_doc = doc
+
+
+def _loaded_doc(text: str) -> ExtractedDoc | None:
+    """最後に読みこんだファイル。いまの文章がそのファイルから来たものでなければ None。
+
+    少し書きかえただけなら、ファイルの注意（OCR が必要など）は残す。
+    文章の行の半分以上が残っていれば、そのファイルから来たものとみなす。
+    """
+    doc = st.session_state.get("input_doc")
+    if not isinstance(doc, ExtractedDoc):
+        return None
+    lines = {ln.strip() for ln in doc.text.splitlines() if ln.strip()}
+    now = {ln.strip() for ln in text.splitlines()}
+    return doc if lines and len(lines & now) * 2 >= len(lines) else None
+
+
+def _extras_start(text: str) -> int | None:
+    """本文以外の情報が始まる位置（見出しの行）。"""
+    pos = text.rfind(f"\n{EXTRAS_HEADING}\n")
+    return pos + 1 if pos >= 0 else None
 
 
 def _render_input(config: Config) -> None:
@@ -68,14 +95,18 @@ def _render_input(config: Config) -> None:
     with main, components.card("mask2"):
         st.markdown("#### どの資料にミノをかぶせますか？")
         st.file_uploader(
-            "ファイルからよむ（.txt / .md）",
-            type=["txt", "md"],
+            f"ファイルからよむ（{' / '.join(sorted(SUFFIXES))}）",
+            type=[s.lstrip(".") for s in sorted(SUFFIXES)],
             key="upload",
             on_change=_load_upload,
+            args=(config,),
         )
         if error := st.session_state.pop("upload_error", None):
             st.error(error)
         text = st.text_area("または、文章をはりつける", height=320, key="input_text")
+        if doc := _loaded_doc(text):
+            for notice in doc.notices:
+                st.warning(notice, icon="⚠️")
         if st.button("かくす言葉をさがす", type="primary", disabled=not text.strip()):
             name = st.session_state.get("input_file", "")
             _detect(text, name, config)
@@ -98,6 +129,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
     old = state.mask()
     same = old.text == text
     manual = [s for s in old.spans if same and s.source is Source.MANUAL]
+    doc = _loaded_doc(text)
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,
@@ -105,6 +137,8 @@ def _detect(text: str, file_name: str, config: Config) -> None:
         spans=detection.spans + manual,
         disabled=old.disabled if same else set(),
         warnings=detection.warnings,
+        notices=doc.notices if doc else [],
+        extras_start=_extras_start(text),
     )
     st.rerun()
 
@@ -144,6 +178,8 @@ def _render_review(config: Config) -> None:
     components.steps(3)
     for warning in ms.warnings:
         st.error(warning, icon="⚠️")
+    for notice in ms.notices:
+        st.warning(notice, icon="⚠️")
     reviewed = review(ms.text, maskable(ms.spans, config.mask), ms.disabled)
 
     side, main, found = st.columns([2, 5, 3], gap="medium")
@@ -159,7 +195,14 @@ def _render_review(config: Config) -> None:
     with main, components.card("mask4"):
         st.markdown("#### いっしょにたしかめましょう")
         st.caption("色つきの言葉をクリックでON/OFF · 文字をえらぶと追加できます")
-        components.review_text(ms.text, reviewed.spans, _toggle, _add)
+        components.review_text(ms.text, reviewed.spans, _toggle, _add, end=ms.extras_start)
+    if ms.extras_start is not None:
+        with main, components.card("mask8"):
+            st.markdown("**本文以外の情報**（メタデータ・注釈・しおり・フォームの値）")
+            st.caption("ここもさがす対象です。クラウドAIにわたすテキストの末尾にも入ります。")
+            components.review_text(
+                ms.text, reviewed.spans, _toggle, _add, start=ms.extras_start, name="review_extras"
+            )
     with main:
         st.caption(
             "見落としがないか、最後にもう一度だけ見てね。ここでOFFにした語はクラウドに届きます。"
@@ -217,6 +260,7 @@ def _start_over() -> None:
     st.session_state.mask_state = state.MaskState()
     st.session_state.input_text = ""
     st.session_state.input_file = ""
+    st.session_state.input_doc = None
 
 
 def _render_result(config: Config) -> None:

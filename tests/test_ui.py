@@ -9,6 +9,7 @@ from kakuremino.config import Config, DetectConfig, OllamaConfig, StoreConfig
 from kakuremino.store.session import SessionInfo
 from kakuremino.ui import launch
 from kakuremino.ui.restore_tab import session_label
+from tests.fixtures import make_fixtures
 
 APP = Path(launch.__file__).with_name("app.py")
 TEXT = "山田商店 sato@example.com 合計1,000円"
@@ -125,3 +126,54 @@ def test_session_labels_are_distinct() -> None:
     now = datetime.now().astimezone()
     infos = [SessionInfo(session_id=i * 8, created_at=now, count=1) for i in "ab"]
     assert len({session_label(i) for i in infos}) == 2
+
+
+def test_pdf_upload_shows_notices_and_extras(at: AppTest) -> None:
+    at.file_uploader[0].upload("a.pdf", make_fixtures.with_extras(), "application/pdf").run()
+    assert not at.exception
+    assert "作成者: 鈴木一郎" in (at.text_area(key="input_text").value or "")
+    assert any("添付ファイル" in w.value for w in at.warning)
+    assert any("人の目でもよく確かめてください" in w.value for w in at.warning)
+    click(at, "かくす言葉をさがす")
+    assert any("添付ファイル" in w.value for w in at.warning)
+    assert any("本文以外の情報" in m.value for m in at.markdown)
+
+
+def test_scanned_pdf_needs_ocr(at: AppTest) -> None:
+    at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
+    assert any("OCRが必要です" in w.value for w in at.warning)
+
+
+def test_broken_pdf_shows_error(at: AppTest) -> None:
+    at.file_uploader[0].upload("b.pdf", b"%PDF broken", "application/pdf").run()
+    assert any("PDFとして読めません" in e.value for e in at.error)
+
+
+def test_notices_and_extras_survive_editing(at: AppTest) -> None:
+    at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
+    scanned = at.text_area(key="input_text").value or ""
+    at.text_area(key="input_text").set_value(scanned + "\n書きたした文章").run()
+    click(at, "かくす言葉をさがす")
+    assert any("OCRが必要です" in w.value for w in at.warning)
+
+    click(at, "資料をえらびなおす")
+    at.file_uploader[0].upload("a.pdf", make_fixtures.with_extras(), "application/pdf").run()
+    text = at.text_area(key="input_text").value or ""
+    at.text_area(key="input_text").set_value("追記\n" + text.replace("\r", "")).run()
+    click(at, "かくす言葉をさがす")
+    assert any("本文以外の情報" in m.value for m in at.markdown)
+    assert not any("OCRが必要です" in w.value for w in at.warning)
+
+
+def test_notices_are_dropped_for_unrelated_text(at: AppTest) -> None:
+    at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
+    at.text_area(key="input_text").set_value(TEXT).run()
+    assert not any("OCRが必要です" in w.value for w in at.warning)
+    click(at, "かくす言葉をさがす")
+    assert not any("OCRが必要です" in w.value for w in at.warning)
+
+
+def test_failed_upload_drops_previous_notices(at: AppTest) -> None:
+    at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
+    at.file_uploader[0].upload("b.pdf", b"%PDF broken", "application/pdf").run()
+    assert not any("OCRが必要です" in w.value for w in at.warning)

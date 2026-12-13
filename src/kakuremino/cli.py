@@ -16,6 +16,8 @@ from kakuremino.detect import detect_all
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
 from kakuremino.doctor import Status, run_checks
 from kakuremino.files import DecodeError, decode_text, write_private
+from kakuremino.formats import SUFFIXES, TEXT_SUFFIXES, read_document
+from kakuremino.formats.base import ExtractedDoc, FormatError
 from kakuremino.mask.masker import instruction, mask_text, maskable
 from kakuremino.models import SOURCE_LABELS, TYPE_LABELS
 from kakuremino.normalize import word_key
@@ -39,7 +41,6 @@ _COLORS = {
     Status.WARN: typer.colors.YELLOW,
     Status.NG: typer.colors.RED,
 }
-TEXT_SUFFIXES = {".txt", ".md"}
 
 ConfigOption = Annotated[
     Path | None,
@@ -64,10 +65,21 @@ def _load_config(path: Path | None) -> Config:
 
 def _read_text(path: Path) -> str:
     if path.suffix.lower() not in TEXT_SUFFIXES:
-        _fail(f"いま読めるのは {', '.join(sorted(TEXT_SUFFIXES))} だけです: {path.name}", 2)
+        _fail(f"読めるのは {', '.join(sorted(TEXT_SUFFIXES))} だけです: {path.name}", 2)
     try:
         return decode_text(path.read_bytes())
     except (OSError, DecodeError) as e:
+        _fail(f"ファイルを読めません: {path.name}（{e}）", 2)
+
+
+def _read_document(path: Path, cfg: Config) -> ExtractedDoc:
+    if path.suffix.lower() not in SUFFIXES:
+        _fail(f"読めるのは {', '.join(sorted(SUFFIXES))} だけです: {path.name}", 2)
+    try:
+        return read_document(path.name, path.read_bytes(), cfg.pdf)
+    except OSError as e:
+        _fail(f"ファイルを読めません: {path.name}（{e.strerror}）", 2)
+    except FormatError as e:
         _fail(f"ファイルを読めません: {path.name}（{e}）", 2)
 
 
@@ -142,7 +154,9 @@ def _read_disabled(path: Path) -> set[str]:
 
 @app.command()
 def mask(
-    input_file: Annotated[Path, typer.Argument(metavar="INPUT", help="元の資料（.txt / .md）")],
+    input_file: Annotated[
+        Path, typer.Argument(metavar="INPUT", help="元の資料（.txt / .md / .pdf）")
+    ],
     out: Annotated[Path, typer.Option(help="マスク済みテキストの出力先")],
     dump_detections: Annotated[
         Path | None, typer.Option(help="検出結果（JSON）の出力先。原文の語句を含む")
@@ -165,7 +179,10 @@ def mask(
             cfg.mask = MaskConfig.model_validate({**cfg.mask.model_dump(), "numbers_mode": numbers})
         except ValidationError:
             _fail("--numbers は token / scale / magnitude / keep のどれかです", 2)
-    text = _read_text(input_file)
+    doc = _read_document(input_file, cfg)
+    text = doc.text
+    for notice in doc.notices:
+        typer.secho(f"注意: {notice}", fg=typer.colors.YELLOW, err=True)
     if any(out.resolve() == p.resolve() for p in (input_file, dump_detections) if p):
         _fail("出力先がほかのファイルと同じです", 2)
     password = _password(session_pass_env, confirm=True)
