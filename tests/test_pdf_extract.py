@@ -207,7 +207,11 @@ def test_table_cells_are_escaped() -> None:
         ("sato@exam\nple.com", "sato@example.com"),
         ("03-1234-\n5678", "03-1234-5678"),
         ("https://example.com/\npath", "https://example.com/path"),
-        ("0312\n345678", "0312345678"),
+        ("http://exam\nple.com", "http://example.com"),
+        ("1,000,\n000円", "1,000,000円"),
+        ("03-1234-5678\n03-9876-5432", "03-1234-5678 03-9876-5432"),
+        ("taro@example.com\nhanako@example.com", "taro@example.com hanako@example.com"),
+        ("100\n200", "100 200"),
         ("Tokyo\nOffice", "Tokyo Office"),
         ("東京\nOffice", "東京 Office"),
         ("株式会社テ\nスト", "株式会社テスト"),
@@ -388,3 +392,18 @@ def test_page_numbers_inside_footer_are_ignored(template: str) -> None:
     ]
     body = extract.to_document(PdfContent(pages), PdfConfig()).body
     assert body.count("株式会社テスト") == 1
+
+
+def test_wrapped_email_in_paragraph_is_joined() -> None:
+    block = Block(
+        [
+            line("連絡先は sato@exam", 60, 300, 300, 312),
+            line("ple.com まで", 60, 314, 300, 326),
+            line("TEL 03-1234-", 60, 328, 300, 340),
+            line("5678 です。", 60, 342, 300, 354),
+            line("お願いします。", 60, 356, 300, 368),
+        ]
+    )
+    body = body_of(page_of(block))
+    assert "sato@example.com まで" in body
+    assert "TEL 03-1234-5678 です。\nお願いします。" in body

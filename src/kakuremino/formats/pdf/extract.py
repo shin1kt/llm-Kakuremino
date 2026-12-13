@@ -64,23 +64,37 @@ def _inside(bbox: BBox, area: BBox) -> bool:
     return area[0] - 1 <= cx <= area[2] + 1 and area[1] - 1 <= cy <= area[3] + 1
 
 
-# この文字をふくむ英数字の語は、メールアドレス・URL・電話番号などの途中とみなす
-_JOINED_TOKEN = re.compile(r"[@./:\-_~%+=#?&\d]")
+# 行末・行頭がこの文字なら、メールアドレス・URL・電話番号・金額などの途中で折り返したとみなす
+_BREAK_CHARS = "@./:-_~%+=#?&,"
+# 「@」のあとにドットがないメールアドレス、ホスト名にドットがない URL は、途中で切れている
+_UNFINISHED = re.compile(r"(?:[^\s@]+@[^\s.]*|https?://[^\s.]*)")
+
+
+def is_token_break(before: str, after: str) -> bool:
+    """行の切れ目が、英数字の語（メールアドレスや電話番号など）の途中か。
+
+    途中で切れた語に空白や改行が入ると、正規表現で検出できなくなる。
+    2行に分けて書いた別々の値（電話番号とFAX番号など）は、くっつけないよう途中とみなさない。
+    """
+    if not (before and after and before[-1].isascii() and after[0].isascii()):
+        return False
+    if before[-1].isspace() or after[0].isspace():
+        return False
+    return (
+        before[-1] in _BREAK_CHARS
+        or after[0] in _BREAK_CHARS
+        or _UNFINISHED.fullmatch(before.split()[-1]) is not None
+    )
 
 
 def _joint(before: str, after: str) -> str:
     """セルの中の改行の位置に入れる文字。
 
     日本語どうしの間は詰める（縦書きのセルは1字ずつ改行されて取り出され、詰めないと
-    「山 田 太 郎」になる）。英数字どうしは空白にするが、メールアドレスや電話番号の途中
-    （「sato@exam」「03-1234-」）なら詰める。空白が入ると検出できなくなるため。
+    「山 田 太 郎」になる）。英数字の語の途中も詰め、それ以外は空白にする。
     """
-    if not (before[-1].isascii() or after[0].isascii()):
+    if not (before[-1].isascii() or after[0].isascii()) or is_token_break(before, after):
         return ""
-    if before[-1].isascii() and after[0].isascii():
-        last, first = before.split()[-1], after.split()[0]
-        if _JOINED_TOKEN.search(last) or first[0] in "@./:-_":
-            return ""
     return " "
 
 
@@ -122,7 +136,13 @@ def _block_item(block: Block) -> _Item:
     if all(line.vertical for line in lines):
         # 縦書きは右の行から読む
         lines = sorted(lines, key=lambda line: -line.bbox[2])
-    return _Item(block.bbox, "\n".join(line.text for line in lines), multiline=len(lines) > 1)
+    # 行の切れ目は改行のまま残すが、英数字の語の途中で折り返したところはつなぐ
+    text = ""
+    for ln in lines:
+        if text:
+            text += "" if is_token_break(text, ln.text) else "\n"
+        text += ln.text
+    return _Item(block.bbox, text, multiline=len(lines) > 1)
 
 
 def _page_items(page: Page) -> list[_Item]:
