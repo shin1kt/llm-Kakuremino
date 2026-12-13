@@ -8,7 +8,14 @@ from lxml import etree
 from kakuremino.formats.base import FormatError
 from kakuremino.formats.office.common import Content, drawing_pieces, q, read_common
 from kakuremino.formats.office.package import BROKEN, OFFICE_REL, Package
-from kakuremino.formats.office.pieces import Piece, Slot, coded_piece, text_piece
+from kakuremino.formats.office.pieces import (
+    Piece,
+    Slot,
+    coded_piece,
+    literal_piece,
+    piece_changed,
+    text_piece,
+)
 from kakuremino.tokens import FUZZY_TOKEN
 
 S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -23,15 +30,9 @@ HEADER_CODE = re.compile(r'&(?:"[^"]*"|\d+|K[0-9A-Fa-f]{6}|K\d\d[+-]\d{3}|.)', r
 # シート名に使えない文字は、全角にする
 _SHEET_CHARS = str.maketrans({c: chr(ord(c) + 0xFEE0) for c in "[]:*?/\\"})
 SHEET_NAME_MAX = 31
-_LITERAL = re.compile(r'"((?:[^"]|"")+)"')
-
 NUMBER_TO_TEXT = (
-    "数値のセル{n}件を、トークンにしたため文字列にしました。計算に使っているセルでは、"
+    "数値・日付のセル{n}件を、トークンにしたため文字列にしました。計算に使っているセルでは、"
     "数式の結果が変わります。"
-)
-FORMULA_TEXT = (
-    "数式の中に文字列が{n}件あります。数式の中はマスクしません。秘匿情報が入っていないか"
-    "確かめてください。"
 )
 EXTERNAL = "ほかのブックへのリンクがあります。リンク先の値（キャッシュ）は確かめていません。"
 SHEET_CUT = (
@@ -47,9 +48,10 @@ class Book:
     workbook: str
     sheets: dict[str, etree._Element] = field(default_factory=dict)
     old_names: list[str] = field(default_factory=list)
-    numbers: list[tuple[etree._Element, Piece]] = field(default_factory=list)
-    # テーブルの列（テーブル名, 列の要素, 書きかえる前の列名）
-    columns: list[tuple[str, etree._Element, str]] = field(default_factory=list)
+    # 数値・日付のセル（セル, 値の部分, 種類 "n" か "d"）
+    cells: list[tuple[etree._Element, Piece, str]] = field(default_factory=list)
+    # テーブルの列（テーブルの名前と表示名, 列の要素, 書きかえる前の列名）
+    columns: list[tuple[tuple[str, ...], etree._Element, str]] = field(default_factory=list)
 
 
 def _string_piece(si: etree._Element) -> Piece:
@@ -103,6 +105,7 @@ def read(pkg: Package) -> tuple[Content, Book]:
         content.body.append(f"## {name}")
         content.body.append(_read_sheet(pkg, target, strings, content, book))
     _read_other(pkg, content, book)
+    _read_formulas(pkg, content, book)
     read_common(pkg, content)
     if any(n.startswith("xl/externalLinks/") for n in pkg.names):
         content.notices.append(EXTERNAL)
@@ -125,10 +128,10 @@ def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, b
             value = piece.text
         elif kind in ("n", "str", "d") and v is not None:
             value = v.text or ""
-            if kind == "n" and f is None:
+            if kind in ("n", "d") and f is None:
                 piece = text_piece(v)
                 content.pieces.append(piece)
-                book.numbers.append((c, piece))
+                book.cells.append((c, piece, kind))
             elif kind == "str" and f is None:
                 # 配列数式の結果が入ったセル（数式は左上のセルにだけある）
                 content.pieces.append(text_piece(v))
@@ -146,8 +149,11 @@ def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, b
             if validation.get(attr):
                 content.pieces.append(text_piece(validation, attr))
                 content.extra("入力規則のメッセージ", validation.get(attr, ""))
-        for formula in validation.iter(q(S, "formula1"), q(XM, "f")):
-            _read_literal(formula, "入力規則の選択肢", content)
+    for link in root.iter(q(S, "hyperlink")):
+        for attr, label in (("display", "リンクの表示"), ("tooltip", "リンクのヒント")):
+            if link.get(attr):
+                content.pieces.append(text_piece(link, attr))
+                content.extra(label, link.get(attr, ""))
     for typ, target, ext in pkg.rels(part).values():
         if ext or not pkg.has(target):
             continue
@@ -179,15 +185,20 @@ def _read_filters(root: etree._Element, content: Content) -> None:
             content.extra("フィルターの値", el.get("val", ""))
 
 
-def _read_literal(el: etree._Element, label: str, content: Content) -> None:
-    """数式が文字列だけ（「"山田,鈴木"」のような選択肢の一覧）なら、書きかえの対象にする。
+def _read_formulas(pkg: Package, content: Content, book: Book) -> None:
+    """数式の中の文字列（「"山田"&A1」や、入力規則の選択肢の一覧）。
 
-    参照（「$A$1」）を含む数式は、数字の置き換えで壊れるので対象にしない。
+    「"」で囲んだ部分だけを書きかえの対象にする。参照や数字は書きかえない。
     """
-    text = (el.text or "").strip()
-    if len(text) >= 2 and text[0] == text[-1] == '"' and '"' not in text[1:-1].replace('""', ""):
-        content.pieces.append(text_piece(el))
-        content.extra(label, text[1:-1])
+    formulas = _formulas(pkg, book) + list(pkg.xml(book.workbook).iter(q(S, "definedName")))
+    for el in formulas:
+        if '"' not in (el.text or ""):
+            continue
+        piece = literal_piece(el)
+        content.pieces.append(piece)
+        for slot in piece.slots:
+            if slot.fixed is None and any(c.isalpha() for c in slot.text):
+                content.extra("数式の中の文字列", slot.text.replace('""', '"'))
 
 
 def _read_other(pkg: Package, content: Content, book: Book) -> None:
@@ -200,16 +211,21 @@ def _read_other(pkg: Package, content: Content, book: Book) -> None:
     # テーブルの列名は見出しのセルと同じでないといけないので、セルといっしょに書きかえる
     for name in pkg.xml_parts("xl/tables/"):
         table = pkg.xml(name)
+        names = tuple(n for n in (table.get("name"), table.get("displayName")) if n)
         for col in table.iter(q(S, "tableColumn")):
             content.pieces.append(text_piece(col, "name"))
-            book.columns.append((table.get("name", ""), col, col.get("name", "")))
+            book.columns.append((names, col, col.get("name", "")))
         _read_filters(table, content)
     # ピボットテーブルの項目名
     for name in pkg.xml_parts("xl/pivotTables/"):
-        for item in pkg.xml(name).iter(q(S, "item")):
-            if item.get("n"):
-                content.pieces.append(text_piece(item, "n"))
-                content.extra("ピボットテーブルの項目名", item.get("n", ""))
+        pivot = pkg.xml(name)
+        for el, attr in [
+            *((e, "n") for e in pivot.iter(q(S, "item"))),
+            *((e, "name") for e in pivot.iter(q(S, "pivotField"), q(S, "dataField"))),
+        ]:
+            if el.get(attr):
+                content.pieces.append(text_piece(el, attr))
+                content.extra("ピボットテーブルの項目名", el.get(attr, ""))
     # ピボットテーブルのキャッシュには、元のセルの値の写しが入っている
     for name in pkg.xml_parts("xl/pivotCache/"):
         for el in pkg.xml(name).iter(q(S, "s")):
@@ -242,23 +258,21 @@ def _sheet_name(name: str, used: set[str]) -> tuple[str, bool]:
     return new, len(new) < len(clean)
 
 
-def _ref_pattern(name: str) -> re.Pattern[str]:
-    quoted = re.escape(name.replace("'", "''"))
-    return re.compile(rf"(?:'{quoted}'|(?<![\w.'\]]){re.escape(name)})!")
-
-
 def _rename_references(pkg: Package, book: Book, renames: dict[str, str]) -> None:
     if not renames:
         return
-    patterns = [
-        (_ref_pattern(old), "'" + new.replace("'", "''") + "'!") for old, new in renames.items()
-    ]
+    # すべての名前を1回の置き換えで変える（ある変更の結果を、別の変更がまた変えないように）
+    olds = sorted(renames, key=len, reverse=True)
+    quoted = "|".join(re.escape(o.replace("'", "''")) for o in olds)
+    bare = "|".join(re.escape(o) for o in olds)
+    pattern = re.compile(rf"(?:'(?P<q>{quoted})'|(?<![\w.'\]])(?P<b>{bare}))!")
+
+    def repl(m: re.Match[str]) -> str:
+        old = m["q"].replace("''", "'") if m["q"] is not None else m["b"]
+        return "'" + renames[old].replace("'", "''") + "'!"
 
     def fix(text: str) -> str:
-        for pattern, repl in patterns:
-            # 新しい名前の「\」を、グループの参照と解釈させない
-            text = pattern.sub(repl.replace("\\", "\\\\"), text)
-        return text
+        return pattern.sub(repl, text)
 
     formulas = _formulas(pkg, book)
     formulas.extend(pkg.xml(book.workbook).iter(q(S, "definedName")))
@@ -300,16 +314,17 @@ def _escape_column(name: str) -> str:
 def _rename_columns(pkg: Package, book: Book) -> None:
     """テーブルの列名を変えたら、数式の構造化参照（Table1[列名]・[@列名]）も書きかえる。"""
     renames = [
-        (table, _escape_column(old), _escape_column(col.get("name", "")))
-        for table, col, old in book.columns
+        (tables, _escape_column(old), _escape_column(col.get("name", "")))
+        for tables, col, old in book.columns
         if col.get("name", "") != old
     ]
     if not renames:
         return
     for el in _formulas(pkg, book):
         text = el.text or ""
-        for table, old, new in renames:
-            if table not in text and "[@" not in text and "[#This Row]" not in text:
+        for tables, old, new in renames:
+            near = any(t in text for t in tables)
+            if not near and "[@" not in text and "[#This Row]" not in text:
                 continue
             text = text.replace(f"[@{old}]", f"[@[{new}]]").replace(f"[{old}]", f"[{new}]")
         el.text = text or el.text
@@ -343,15 +358,15 @@ def after_edit(pkg: Package, content: Content, book: Book, masking: bool) -> lis
     _rename_columns(pkg, book)
 
     converted = 0
-    for cell, piece in book.numbers:
+    for cell, piece, kind in book.cells:
         v = piece.slots[0].element
-        if v.getparent() is None:
+        if v.getparent() is None or not piece_changed(piece):
             continue
         value = v.text or ""
-        if (number := _number(value)) is not None:
+        if kind == "n" and (number := _number(value)) is not None:
             v.text = number
             continue
-        # 数値をトークンにしたセルは、文字列のセルにする
+        # 数値・日付をトークンにしたセルは、文字列のセルにする
         converted += 1
         cell.remove(v)
         cell.set("t", "inlineStr")
@@ -359,26 +374,29 @@ def after_edit(pkg: Package, content: Content, book: Book, masking: bool) -> lis
         etree.SubElement(inline, q(S, "t")).text = value
     if converted and masking:
         notices.append(NUMBER_TO_TEXT.format(n=converted))
+    # 数式の結果（キャッシュ）は、元の文字（マスクのとき）やトークン（復元のとき）の写しなので
+    # 消して、開いたときに計算しなおさせる
+    _drop_formula_results(pkg, book)
     if masking:
-        notices.extend(_drop_caches(pkg, book))
+        _drop_copies(pkg, book)
     return notices
 
 
-def _drop_caches(pkg: Package, book: Book) -> list[str]:
-    """数式の結果（キャッシュ）とふりがなを消す。どちらも元の文字の写しが入っている。"""
-    literals = 0
+def _drop_formula_results(pkg: Package, book: Book) -> None:
     for root in book.sheets.values():
         for cell in root.iter(q(S, "c")):
-            f = cell.find(q(S, "f"))
-            if f is None:
+            if cell.find(q(S, "f")) is None:
                 continue
-            if any(m[1].strip() for m in _LITERAL.finditer(f.text or "")):
-                literals += 1
             v = cell.find(q(S, "v"))
             if v is not None:
                 cell.remove(v)
             if "t" in cell.attrib:
                 del cell.attrib["t"]
+    _recalculate_on_load(pkg.xml(book.workbook))
+
+
+def _drop_copies(pkg: Package, book: Book) -> None:
+    """ふりがな・PC のフォルダの場所・ピボットテーブルのデータの写しを消す。"""
     roots = [*book.sheets.values()]
     roots += [
         pkg.xml(t)
@@ -390,11 +408,19 @@ def _drop_caches(pkg: Package, book: Book) -> list[str]:
             parent = rph.getparent()
             if parent is not None:
                 parent.remove(rph)
-    _recalculate_on_load(pkg.xml(book.workbook))
     _drop_local_info(pkg.xml(book.workbook))
+    # ピボットテーブルは、開いたときに元のセルから作りなおさせる。数値・日付の写しは
+    # トークンに置き換えられないので、データの写し（records）と最小・最大の値を消す
     for name in pkg.xml_parts("xl/pivotCache/pivotCacheDefinition"):
         pkg.xml(name).set("refreshOnLoad", "1")
-    return [FORMULA_TEXT.format(n=literals)] if literals else []
+        for items in pkg.xml(name).iter(q(S, "sharedItems")):
+            for attr in ("minValue", "maxValue", "minDate", "maxDate"):
+                items.attrib.pop(attr, "")
+    for name in pkg.xml_parts("xl/pivotCache/pivotCacheRecords"):
+        records = pkg.xml(name)
+        for r in list(records):
+            records.remove(r)
+        records.set("count", "0")
 
 
 def _drop_local_info(workbook: etree._Element) -> None:

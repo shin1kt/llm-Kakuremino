@@ -117,6 +117,12 @@ def read(pkg: Package) -> Content:
                 _read_comments(pkg.xml(name), content)
         elif name.startswith("ppt/") and name.rsplit("/", 1)[-1] in _AUTHOR_PARTS:
             _read_authors(pkg.xml(name), content)
+    # セクション名と、目的別スライドショーの名前
+    for el in pkg.xml(main).iter():
+        named = isinstance(el.tag, str) and etree.QName(el).localname in ("section", "custShow")
+        if named and el.get("name"):
+            content.pieces.append(text_piece(el, "name"))
+            content.extra("セクション名", el.get("name", ""))
     read_common(pkg, content)
     return content
 

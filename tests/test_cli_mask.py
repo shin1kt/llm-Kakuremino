@@ -168,9 +168,9 @@ def test_restore_rejects_pdf(work: Path) -> None:
     assert result.exit_code == 2
 
 
-def _mask_office(work: Path, name: str, *extra: str) -> Result:
+def _mask_office(work: Path, name: str, *extra: str, words: str = "") -> Result:
     (work / "d.csv").write_text(
-        f"{make_office.PERSON},PERSON\n{make_office.ORG},ORG\n", encoding="utf-8"
+        f"{make_office.PERSON},PERSON\n{make_office.ORG},ORG\n{words}", encoding="utf-8"
     )
     return run(
         work,
@@ -216,9 +216,15 @@ def test_mask_and_restore_docx(work: Path) -> None:
 
 def test_mask_xlsx_reports_file_notices(work: Path) -> None:
     (work / "in.xlsx").write_bytes(make_office.xlsx_file())
-    result = _mask_office(work, "in.xlsx", "--file-out", str(work / "masked.xlsx"))
+    result = _mask_office(
+        work,
+        "in.xlsx",
+        "--file-out",
+        str(work / "masked.xlsx"),
+        words=f"{make_office.AMOUNT},AMOUNT\n",
+    )
     assert result.exit_code == 0, result.output
-    assert "数式の中に文字列" in result.output.replace("\n", "")
+    assert "文字列にしました" in result.output.replace("\n", "")
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,7 @@ from kakuremino.formats.office import docx, pptx, xlsx
 from kakuremino.formats.office.common import Content, clear_people
 from kakuremino.formats.office.package import BROKEN, Package
 from kakuremino.formats.office.pieces import Masker, apply_all
+from kakuremino.formats.office.scan import find_raw_leaks
 from kakuremino.models import MappingEntry
 from kakuremino.restore.report import RestoreReport
 from kakuremino.restore.restorer import restore_edits, restore_text
@@ -35,12 +36,18 @@ class MaskedFile:
 class LeakError(FormatError):
     """マスクしたファイルに、元の語が残っている。"""
 
-    def __init__(self, tokens: list[str]) -> None:
+    def __init__(self, tokens: list[str], parts: list[str] | None = None) -> None:
         self.tokens = tokens
+        self.parts = parts or []
+        more = " など" if len(self.parts) > 3 else ""
+        where = (
+            f"置き換えられない場所（{'、'.join(self.parts[:3])}{more}）に残っています。"
+            if self.parts
+            else "語が段落やセルをまたいでいるおそれがあります。"
+        )
         super().__init__(
             f"マスクしたファイルに、{len(tokens)}種類の元の語が残っています"
-            f"（{'、'.join(tokens)}）。語が段落やセルをまたいでいるおそれがあります。"
-            "ファイルは作りませんでした。"
+            f"（{'、'.join(tokens)}）。{where}ファイルは作りませんでした。"
         )
 
 
@@ -69,12 +76,27 @@ def _open(name: str, data: bytes) -> _Opened:
         raise FormatError(f"読めるのは {', '.join(sorted(SUFFIXES))} だけです")
     with _broken_as_format_error():
         pkg = Package(data)
+        _refuse_strict(pkg)
         if suffix == ".docx":
             return _Opened(suffix, pkg, docx.read(pkg))
         if suffix == ".pptx":
             return _Opened(suffix, pkg, pptx.read(pkg))
         content, book = xlsx.read(pkg)
         return _Opened(suffix, pkg, content, book)
+
+
+STRICT = (
+    "Strict Open XML 形式のファイルには対応していません。"
+    "通常の形式（Word文書・Excelブック・PowerPointプレゼンテーション）で保存しなおしてください"
+)
+
+
+def _refuse_strict(pkg: Package) -> None:
+    """Strict 形式は名前空間がちがい、本文を読めないまま元の語が残るので読まない。"""
+    for _typ, target, external in pkg.rels("").values():
+        readable = not external and pkg.has(target) and target.endswith(".xml")
+        if readable and "purl.oclc.org/ooxml" in pkg.xml(target).tag:
+            raise FormatError(STRICT)
 
 
 def _document(opened: _Opened) -> ExtractedDoc:
@@ -100,6 +122,8 @@ def _after_edit(opened: _Opened, masking: bool) -> list[str]:
 def mask_bytes(name: str, data: bytes, mappings: list[MappingEntry]) -> MaskedFile:
     """元の語をトークンに置き換えたファイルを作る。元の語が残ったら LeakError。"""
     opened = _open(name, data)
+    if opened.content.cannot_mask:
+        raise FormatError(opened.content.cannot_mask)
     with _broken_as_format_error():
         changed = apply_all(opened.content.pieces, Masker(mappings).edits)
         notices = _after_edit(opened, masking=True)
@@ -114,6 +138,10 @@ def mask_bytes(name: str, data: bytes, mappings: list[MappingEntry]) -> MaskedFi
     check = extract_bytes(name, out)
     if leaks := find_leaks(check.text, mappings):
         raise LeakError([m.token for m in leaks])
+    # 読み取っていない場所も含めて、ファイルの中のすべての文字を調べる
+    if raw := find_raw_leaks(Package(out), mappings):
+        tokens = list(dict.fromkeys(t for found in raw.values() for t in found))
+        raise LeakError(tokens, list(raw))
     log.event("office_mask", changed=len(changed))
     return MaskedFile(out, notices)
 

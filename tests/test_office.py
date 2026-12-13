@@ -118,7 +118,8 @@ def test_docx_text() -> None:
     extras = "\n".join(doc.extras)
     for word in (fx.AUTHOR, fx.REVIEWER, f"{fx.PERSON}さんに確認", f"mailto:{fx.EMAIL}"):
         assert word in extras
-    assert fx.DELETED not in doc.text
+    assert fx.DELETED not in body
+    assert f"変更履歴で削除した文字: {fx.DELETED}" in doc.extras
     assert any("変更履歴" in n for n in doc.notices)
 
 
@@ -153,10 +154,12 @@ def test_docx_round_trip() -> None:
     assert doc.tables[0].cell(1, 0).text == fx.PERSON
 
 
-def test_docx_deleted_text_stays_with_notice() -> None:
-    masked = mask_bytes("a.docx", fx.docx_file(tracked=True), MAPPINGS)
-    assert fx.REVIEWER not in _all_xml(masked.data)  # 変更履歴の作成者は消える
-    assert fx.DELETED in _all_xml(masked.data)  # 削除した文字は残る（注意を出す）
+def test_docx_deleted_text_is_masked() -> None:
+    deleted = MappingEntry(token="[PERSON_009]", original=fx.DELETED, type=T.PERSON)
+    masked = mask_bytes("a.docx", fx.docx_file(tracked=True), [*MAPPINGS, deleted])
+    raw = _all_xml(masked.data)
+    assert fx.REVIEWER not in raw  # 変更履歴の作成者
+    assert fx.DELETED not in raw and "[PERSON_009]" in raw  # 削除した文字
 
 
 def test_word_across_paragraphs_is_a_leak() -> None:
@@ -196,9 +199,8 @@ def test_xlsx_mask_renames_sheets_and_references() -> None:
     assert wb["名簿"].tables["Members"].tableColumns[1].name == "[PERSON_001]"
     assert wb.properties.creator in ("", None)
     assert any("文字列にしました" in n for n in masked.notices)
-    assert any("数式の中に文字列が1件" in n for n in masked.notices)
-    # 数式の中の文字列はマスクしない（注意だけ出す）
-    raw = re.sub(r"<f>.*?</f>", "", _all_xml(masked.data))
+    assert first["C2"].value == '="[ORG_001]"&B1'  # 数式の中の文字列も置き換える
+    raw = _all_xml(masked.data)
     for secret in SECRETS:
         assert secret not in raw
     assert "ヤマダタロウ" not in raw
@@ -490,7 +492,7 @@ def test_excel_filters_validation_and_pivot_items_are_masked() -> None:
     )
     extras = "\n".join(extract_bytes("a.xlsx", data).extras)
     assert f"フィルターの値: {fx.PERSON}" in extras
-    assert f"入力規則の選択肢: {fx.PERSON},{fx.NOTE}" in extras
+    assert f"数式の中の文字列: {fx.PERSON},{fx.NOTE}" in extras
     masked = mask_bytes("a.xlsx", data, MAPPINGS).data
     raw = re.sub(r"<f>.*?</f>", "", _all_xml(masked))
     for word in (fx.PERSON, fx.NOTE, fx.AUTHOR):
@@ -585,8 +587,13 @@ def test_structured_references_follow_column_names() -> None:
 
 def test_long_sheet_names_are_cut_outside_tokens() -> None:
     long_name = "あ" * 20 + fx.PERSON + "い" * 6  # 30文字。トークンにすると38文字
-    data = _xlsx_with(
-        "xl/workbook.xml", lambda x: x.replace(f'name="{fx.PERSON}"', f'name="{long_name}"')
+    data = fx.patch(
+        _xlsx_with(
+            "xl/workbook.xml", lambda x: x.replace(f'name="{fx.PERSON}"', f'name="{long_name}"')
+        ),
+        "xl/worksheets/sheet3.xml",
+        # openpyxl は日本語を文字参照（&#23665; など）で書く
+        lambda x: x.replace("".join(f"&#{ord(c)};" for c in fx.PERSON), long_name),
     )
     masked = mask_bytes("a.xlsx", data, MAPPINGS)
     name = load_workbook(io.BytesIO(masked.data)).sheetnames[0]
@@ -601,3 +608,188 @@ def _docx_with(xml: str) -> bytes:
         "word/document.xml",
         lambda x: x.replace("<w:sectPr", xml + "<w:sectPr", 1),
     )
+
+
+# --- 3周目のレビューの指摘
+
+
+def test_strict_files_are_refused() -> None:
+    strict = "http://purl.oclc.org/ooxml/wordprocessingml/main"
+    data = fx.patch(
+        fx.docx_paragraphs(fx.PERSON),
+        "word/document.xml",
+        lambda x: x.replace("http://schemas.openxmlformats.org/wordprocessingml/2006/main", strict),
+    )
+    with pytest.raises(FormatError, match="Strict"):
+        extract_bytes("a.docx", data)
+
+
+def test_leaks_in_unread_parts_stop_the_file() -> None:
+    data = _add_part(fx.docx_file(), "word/unknown.xml", f"<x><y>{fx.PERSON}</y></x>")
+    with pytest.raises(LeakError) as e:
+        mask_bytes("a.docx", data, MAPPINGS)
+    assert e.value.parts == ["word/unknown.xml"]
+    assert fx.PERSON not in str(e.value)
+
+
+def test_numbers_in_attributes_are_not_leaks() -> None:
+    # 図形の座標などの数値は、数字だけの語と同じでも、もれとみなさない
+    data = _add_part(fx.docx_file(), "word/unknown.xml", f'<x w="{fx.AMOUNT}"/>')
+    mask_bytes("a.docx", data, MAPPINGS)
+
+
+def test_pivot_caches_are_cleared() -> None:
+    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    definition = (
+        f'<pivotCacheDefinition {ns}><cacheFields count="2"><cacheField name="担当">'
+        f'<sharedItems><s v="{fx.PERSON}"/></sharedItems></cacheField><cacheField name="金額">'
+        f'<sharedItems containsNumber="1" minValue="{fx.AMOUNT}" maxValue="{fx.AMOUNT}"/>'
+        "</cacheField></cacheFields></pivotCacheDefinition>"
+    )
+    records = (
+        f'<pivotCacheRecords {ns} count="1"><r><x v="0"/><n v="{fx.AMOUNT}"/></r>'
+        "</pivotCacheRecords>"
+    )
+    pivot = (
+        f'<pivotTableDefinition {ns} name="P"><pivotFields count="1">'
+        f'<pivotField name="{fx.AUTHOR}">'
+        f'<items count="1"><item n="{fx.NOTE}" x="0"/></items></pivotField></pivotFields>'
+        f'<dataFields count="1"><dataField name="合計 / {fx.PERSON}" fld="1"/></dataFields>'
+        "</pivotTableDefinition>"
+    )
+    data = fx.xlsx_file()
+    data = _add_part(data, "xl/pivotCache/pivotCacheDefinition1.xml", definition)
+    data = _add_part(data, "xl/pivotCache/pivotCacheRecords1.xml", records)
+    data = _add_part(data, "xl/pivotTables/pivotTable1.xml", pivot)
+    extras = "\n".join(extract_bytes("a.xlsx", data).extras)
+    assert f"ピボットテーブルの項目名: 合計 / {fx.PERSON}" in extras
+    raw = _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data)
+    for word in (fx.PERSON, fx.AUTHOR, fx.NOTE, f'"{fx.AMOUNT}"'):
+        assert word not in raw
+
+
+def test_link_tooltips_and_display_text_are_masked() -> None:
+    link = (
+        f'<hyperlinks><hyperlink ref="A1" display="{fx.EMAIL}" tooltip="{fx.AUTHOR}宛て"/>'
+        "</hyperlinks>"
+    )
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml", lambda x: x.replace("<pageMargins", link + "<pageMargins", 1)
+    )
+    raw = _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data)
+    assert fx.EMAIL not in raw and fx.AUTHOR not in raw
+
+    tip = (
+        f'<w:p><w:hyperlink w:anchor="x" w:tooltip="{fx.NOTE}の連絡先">'
+        "<w:r><w:t>a</w:t></w:r></w:hyperlink></w:p>"
+    )
+    raw = _all_xml(mask_bytes("a.docx", _docx_with(tip), MAPPINGS).data)
+    assert fx.NOTE not in raw
+
+
+def test_ruby_reading_is_removed() -> None:
+    ruby = (
+        "<w:p><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>やまだたろう</w:t></w:r></w:rt>"
+        f"<w:rubyBase><w:r><w:t>{fx.PERSON}</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p>"
+    )
+    data = _docx_with(ruby)
+    body = extract_bytes("a.docx", data).body
+    assert fx.PERSON in body and "やまだ" not in body
+    raw = _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+    assert "やまだ" not in raw and "[PERSON_001]" in raw
+
+
+def test_section_names_are_masked() -> None:
+    section = (
+        '<p:extLst><p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"><p14:sectionLst '
+        'xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
+        f'<p14:section name="{fx.ORG}向け" id="{{00000000-0000-0000-0000-000000000001}}">'
+        "<p14:sldIdLst/></p14:section></p14:sectionLst></p:ext></p:extLst>"
+    )
+    data = fx.patch(
+        fx.pptx_file(),
+        "ppt/presentation.xml",
+        lambda x: x.replace("</p:presentation>", section + "</p:presentation>"),
+    )
+    assert f"セクション名: {fx.ORG}向け" in extract_bytes("a.pptx", data).extras
+    assert fx.ORG not in _all_xml(mask_bytes("a.pptx", data, MAPPINGS).data)
+
+
+def test_alt_chunk_is_reported_and_not_masked() -> None:
+    rel = (
+        '<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/aFChunk" Target="afchunk.mht"/></Relationships>'
+    )
+    data = fx.patch(
+        _add_part(fx.docx_paragraphs("a"), "word/afchunk.mht", fx.PERSON),
+        "word/_rels/document.xml.rels",
+        lambda x: x.replace("</Relationships>", rel),
+    )
+    assert any("altChunk" in n for n in extract_bytes("a.docx", data).notices)
+    with pytest.raises(FormatError, match="altChunk"):
+        mask_bytes("a.docx", data, MAPPINGS)
+
+
+def test_escaped_links_keep_other_escapes() -> None:
+    from kakuremino.formats.office.pieces import Slot
+
+    el = etree.Element("r", Target="https://x/" + quote(fx.PERSON) + "?q=100%25&p=a%2Fb")
+    slot = Slot(el, "Target", url=True)
+    assert slot.text == f"https://x/{fx.PERSON}?q=100%&p=a/b"
+    slot.text = slot.text.replace(fx.PERSON, "[PERSON_001]")
+    assert el.get("Target") == "https://x/[PERSON_001]?q=100%25&p=a%2Fb"
+
+
+def test_sheet_renames_do_not_chain() -> None:
+    swap = [
+        MappingEntry(token="名簿", original=fx.PERSON, type=T.PERSON),
+        MappingEntry(token="Z", original="名簿", type=T.ORG),
+    ]
+    wb = load_workbook(io.BytesIO(mask_bytes("a.xlsx", fx.xlsx_file(), swap).data))
+    assert wb.sheetnames == ["名簿", "Z", "集計"]
+    assert wb["集計"]["A1"].value == "='名簿'!A2"  # 「Z」にならない
+
+
+def test_structured_references_use_display_names() -> None:
+    data = fx.patch(
+        _xlsx_with(
+            "xl/worksheets/sheet2.xml",
+            lambda x: x.replace(
+                "</sheetData>",
+                f'<row r="5"><c r="A5"><f>SUM(売上[{fx.PERSON}])</f></c></row></sheetData>',
+            ),
+        ),
+        "xl/tables/table1.xml",
+        lambda x: x.replace('displayName="Members"', 'displayName="売上"'),
+    )
+    raw = _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data)
+    assert "<f>SUM(売上['[PERSON_001']])</f>" in raw
+
+
+def test_date_cells_can_be_masked() -> None:
+    date = MappingEntry(token="[DATE_001]", original="1980-04-01T00:00:00", type=T.DATE)
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace(
+            "</sheetData>",
+            '<row r="9"><c r="A9" t="d"><v>1980-04-01T00:00:00</v></c></row></sheetData>',
+        ),
+    )
+    masked = mask_bytes("a.xlsx", data, [*MAPPINGS, date])
+    assert load_workbook(io.BytesIO(masked.data))["集計"]["A9"].value == "[DATE_001]"
+
+
+def test_restore_drops_formula_results() -> None:
+    masked = mask_bytes("a.xlsx", fx.xlsx_file(), MAPPINGS).data
+    # Excel で開いて保存すると、数式の結果にトークンが入る
+    cached = fx.patch(
+        masked,
+        "xl/worksheets/sheet1.xml",
+        lambda x: re.sub(
+            r"(<c r=\"C2\"[^>]*>)(<f>.*?</f>)", r"\1\2<v>[ORG_001][PERSON_001]</v>", x
+        ),
+    )
+    assert "<v>[ORG_001][PERSON_001]</v>" in _all_xml(cached)
+    restored, _ = restore_bytes("a.xlsx", cached, MAPPINGS)
+    raw = _all_xml(restored)
+    assert "[ORG_001]" not in raw and 'fullCalcOnLoad="1"' in raw

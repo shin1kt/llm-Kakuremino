@@ -23,8 +23,12 @@ _PARTS = {
     "endnotes": "文末脚注",
 }
 TRACKED = (
-    "変更履歴（削除した文字など）が残っています。削除した文字はマスクされず、マスク済みの"
-    "ファイルにも残ります。Wordで変更履歴をすべて承諾してから読みこんでください。"
+    "変更履歴（削除した文字など）が残っています。削除した文字も「本文以外の情報」に出して"
+    "置き換えますが、Wordで変更履歴をすべて承諾してから読みこむと確実です。"
+)
+ALT_CHUNK = (
+    "ほかの文書をはめこんだ部分（altChunk）があります。その中の文字は読めないため、"
+    "マスク済みファイルは作れません。Wordで開いて保存しなおしてから読みこんでください。"
 )
 
 
@@ -44,6 +48,9 @@ def paragraph_piece(p: etree._Element) -> Piece:
         parent = el.getparent()
         # 段落の書式のタブ位置（w:pPr/w:tabs/w:tab）は文字ではない
         if el.tag != T and (parent is None or parent.tag != q(W, "r")):
+            continue
+        # ふりがな（w:rt）は読まない。マスクしたファイルでは消す
+        if el.tag == T and under(el, q(W, "rt")):
             continue
         if el.tag == T:
             slots.append(Slot(el, preserve=True))
@@ -137,6 +144,9 @@ def read(pkg: Package) -> Content:
             comments = target
         elif kind == "people":
             people = target
+        elif kind == "aFChunk":
+            content.notices.append(ALT_CHUNK)
+            content.cannot_mask = ALT_CHUNK
 
     if people is None and pkg.has("word/people.xml"):
         people = "word/people.xml"
@@ -156,6 +166,17 @@ def read(pkg: Package) -> Content:
             content.pieces.append(code)
             if "@" in code.text or "://" in code.text:
                 content.extra("フィールド", code.text)
+        for p in root.iter(P):
+            # 変更履歴で削除した文字
+            deleted = [Slot(t) for t in p.iter(q(W, "delText")) if _nearest_p(t) is p]
+            if deleted:
+                piece = Piece(deleted)
+                content.pieces.append(piece)
+                content.extra("変更履歴で削除した文字", piece.text)
+        for link in root.iter(q(W, "hyperlink")):
+            if link.get(q(W, "tooltip")):
+                content.pieces.append(text_piece(link, q(W, "tooltip")))
+                content.extra("リンクのヒント", link.get(q(W, "tooltip"), ""))
         for el in root.iter():
             for attr in _AUTHORS:
                 if el.get(attr) is not None:
@@ -174,10 +195,13 @@ def read(pkg: Package) -> Content:
 
 
 def after_mask(pkg: Package, content: Content) -> list[str]:
-    # コメント・変更履歴の作成者のイニシャルは、名前から作られるので消す
+    # コメント・変更履歴の作成者のイニシャルは、名前から作られるので消す。ふりがなも消す
     for name in pkg.names:
         if name.startswith("word/") and name.endswith(".xml"):
             for el in pkg.xml(name).iter():
                 if el.get(q(W, "initials")):
                     el.set(q(W, "initials"), "")
+            for rt in pkg.xml(name).iter(q(W, "rt")):
+                for t in rt.iter(T):
+                    t.text = ""
     return []

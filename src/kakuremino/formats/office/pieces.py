@@ -5,10 +5,11 @@ Word や PowerPoint の段落は、太字・色などの書式ごとに run に�
 かかった run を書きかえる（最初の run に置き換えた文字を入れ、残りの run からは削る）。
 """
 
+import difflib
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from lxml import etree
 
@@ -16,8 +17,9 @@ from kakuremino.models import MappingEntry
 from kakuremino.normalize import normalize, word_pattern
 
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
-# エスケープしなおすときに、そのまま残す文字（URL の区切りと、すでにエスケープした「%」）
-_URL_SAFE = ":/?#[]@!$&'()*+,;=%~-._"
+# 置き換えた文字をエスケープするときに、そのまま残す文字（URL の区切り）
+_URL_SAFE = ":/?#[]@!$&'()*+,;=~-._"
+_ESCAPES = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
 
 Edit = tuple[int, int, str]
 
@@ -58,7 +60,7 @@ class Slot:
             return self.segments.parts[self.index]
         if self.attr is not None:
             value = self.element.get(self.attr) or ""
-            return unquote(value) if self.url else value
+            return "".join(c for c, _ in url_units(value)) if self.url else value
         return self.element.text or ""
 
     @text.setter
@@ -67,11 +69,49 @@ class Slot:
         if self.segments is not None:
             self.segments.set(self.index, value)
         elif self.attr is not None:
-            self.element.set(self.attr, quote(value, safe=_URL_SAFE) if self.url else value)
+            old = self.element.get(self.attr) or ""
+            self.element.set(self.attr, _requote(old, value) if self.url else value)
         else:
             self.element.text = value
             if self.preserve:
                 self.element.set(XML_SPACE, "preserve")
+
+
+def url_units(raw: str) -> list[tuple[str, str]]:
+    """%エスケープした文字列を、(もどした1文字, 元の書き方) に分ける。
+
+    UTF-8 としてもどせないエスケープは、もどさずにそのまま1文字ずつ扱う。
+    """
+    units: list[tuple[str, str]] = []
+    pos = 0
+    for m in _ESCAPES.finditer(raw):
+        units += [(c, c) for c in raw[pos : m.start()]]
+        try:
+            text = bytes.fromhex(m[0].replace("%", "")).decode("utf-8")
+        except UnicodeDecodeError:
+            units += [(c, c) for c in m[0]]
+        else:
+            k = m.start()
+            for ch in text:
+                n = len(ch.encode()) * 3
+                units.append((ch, raw[k : k + n]))
+                k += n
+        pos = m.end()
+    units += [(c, c) for c in raw[pos:]]
+    return units
+
+
+def _requote(raw: str, new: str) -> str:
+    """変わった部分だけをエスケープする。変わっていない部分は元の書き方（%2F など）を残す。"""
+    units = url_units(raw)
+    old = "".join(c for c, _ in units)
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if op == "equal":
+            out += [r for _, r in units[i1:i2]]
+        else:
+            out.append(quote(new[j1:j2], safe=_URL_SAFE))
+    return "".join(out)
 
 
 def text_piece(element: etree._Element, attr: str | None = None) -> "Piece":
@@ -100,11 +140,43 @@ def coded_piece(element: etree._Element, code: re.Pattern[str]) -> "Piece":
     )
 
 
+def literal_piece(element: etree._Element) -> "Piece":
+    """数式。「"」で囲んだ文字列の中だけを書きかえの対象にする（参照や数字は書きかえない）。"""
+    raw = element.text or ""
+    parts: list[str] = []
+    editable: list[bool] = []
+    pos = 0
+    for m in LITERAL.finditer(raw):
+        parts += [raw[pos : m.start() + 1], m[1], '"']
+        editable += [False, True, False]
+        pos = m.end()
+    parts.append(raw[pos:])
+    editable.append(False)
+    holder = Segments(element, parts)
+    return Piece(
+        [
+            Slot(element, segments=holder, index=i)
+            if editable[i]
+            else Slot(element, fixed=parts[i])
+            for i in range(len(parts))
+        ]
+    )
+
+
+LITERAL = re.compile(r'"((?:[^"]|"")*)"')
+
+
+def piece_changed(piece: "Piece") -> bool:
+    """apply で書きかえられたか。"""
+    return piece.changed
+
+
 @dataclass
 class Piece:
     """ひとつながりの文字（段落・セル・属性の値など）。"""
 
     slots: list[Slot] = field(default_factory=list)
+    changed: bool = False
 
     @property
     def text(self) -> str:
@@ -136,6 +208,7 @@ class Piece:
         for slot, old, new_text in zip(self.slots, before, texts, strict=True):
             if old != new_text:
                 slot.text = new_text
+                self.changed = True
 
 
 def choose(found: Iterable[Edit]) -> list[Edit]:

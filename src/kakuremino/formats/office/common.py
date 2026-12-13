@@ -47,6 +47,8 @@ class Content:
     extras: list[str] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
     pieces: list[Piece] = field(default_factory=list)
+    # マスク済みファイルを作れない理由（読めない部分があるときなど）
+    cannot_mask: str = ""
 
     def extra(self, label: str, value: str) -> None:
         value = " ".join(value.split())
@@ -133,7 +135,13 @@ def read_shape_names(pkg: Package, content: Content) -> None:
         if not name.endswith(".xml") or not name.startswith(("word/", "ppt/", "xl/drawings/")):
             continue
         for el in pkg.xml(name).iter():
-            if not isinstance(el.tag, str) or etree.QName(el).localname not in _SHAPE_PROPS:
+            if not isinstance(el.tag, str):
+                continue
+            local = etree.QName(el).localname
+            if local in ("hlinkClick", "hlinkHover") and el.get("tooltip"):
+                content.pieces.append(text_piece(el, "tooltip"))
+                content.extra("リンクのヒント", el.get("tooltip", ""))
+            if local not in _SHAPE_PROPS:
                 continue
             for attr, label in (
                 ("descr", "代替テキスト"),
