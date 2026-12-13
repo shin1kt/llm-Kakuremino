@@ -57,8 +57,32 @@ def _literal(data: bytes, start: int) -> tuple[bytes, int]:
     return bytes(out), i
 
 
-def strings(data: bytes) -> Iterator[tuple[int, int, bytes]]:
-    """PDF の文字列（リテラル・16進数）。（始まり, 終わり, 中身）。"""
+# コンテンツストリームのインライン画像（BI … ID <バイナリ> EI）
+_INLINE_IMAGE = re.compile(rb"(?<![^\s\]>)])BI\s.*?\sID\s", re.S)
+_INLINE_END = re.compile(rb"\sEI(?=[\s/\[(<]|$)")
+
+
+def _skip_inline_images(data: bytes) -> bytes:
+    """インライン画像のバイナリを除く。バイナリの中の「<」「(」を文字列とみなさないため。"""
+    out = bytearray()
+    i = 0
+    while (start := _INLINE_IMAGE.search(data, i)) is not None:
+        end = _INLINE_END.search(data, start.end())
+        if end is None:
+            out += data[i : start.start()]
+            return bytes(out)
+        out += data[i : start.start()] + b" "
+        i = end.end()
+    out += data[i:]
+    return bytes(out)
+
+
+def strings(data: bytes, content: bool = False) -> Iterator[tuple[int, int, bytes]]:
+    """PDF の文字列（リテラル・16進数）。（始まり, 終わり, 中身）。
+
+    content が True なら、コンテンツストリームとしてインライン画像を除いてから読む。"""
+    if content:
+        data = _skip_inline_images(data)
     i = 0
     while i < len(data):
         c = data[i]
@@ -110,6 +134,10 @@ def _text_streams(doc: pymupdf.Document) -> set[int]:
     return xrefs
 
 
+# フォントの情報（/Registry (Adobe) /Ordering (Japan1) など）。利用者の書いた文字は入らない
+_FONT_OBJECT = re.compile(r"/Type\s*/(?:Font|FontDescriptor)\b|/Registry\s*\(")
+
+
 def all_strings(doc: pymupdf.Document) -> Iterator[bytes]:
     streams = _text_streams(doc)
     for xref in range(1, doc.xref_length()):
@@ -117,10 +145,11 @@ def all_strings(doc: pymupdf.Document) -> Iterator[bytes]:
             obj = doc.xref_object(xref, compressed=True)
         except Exception:  # 壊れた・空のオブジェクト
             continue
-        for _, _, value in strings(obj.encode("latin-1", "replace")):
-            yield value
+        if not _FONT_OBJECT.search(obj):
+            for _, _, value in strings(obj.encode("latin-1", "replace")):
+                yield value
         if xref in streams:
-            for _, _, value in strings(doc.xref_stream(xref) or b""):
+            for _, _, value in strings(doc.xref_stream(xref) or b"", content=True):
                 yield value
 
 

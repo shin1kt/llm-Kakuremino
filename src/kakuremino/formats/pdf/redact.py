@@ -217,8 +217,30 @@ def _free_part(box: BBox, direction: tuple[int, int], others: list[BBox]) -> BBo
     return (x0, y0, x1, y1)
 
 
+def _clear_outside(page: pymupdf.Page) -> None:
+    """表示範囲（CropBox）の外にある文字を消す。
+
+    表示範囲の外の文字は、PyMuPDF では読み取れないので、元の語かどうか確かめられない。
+    見えない場所なので、すべて消す。"""
+    box = page.cropbox
+    far = 1e5
+    for rect in (
+        pymupdf.Rect(-far, -far, far, box.y0),
+        pymupdf.Rect(-far, box.y1, far, far),
+        pymupdf.Rect(-far, box.y0, box.x0, box.y1),
+        pymupdf.Rect(box.x1, box.y0, far, box.y1),
+    ):
+        page.add_redact_annot(rect, fill=None)
+    page.apply_redactions(
+        images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+        graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+        text=pymupdf.PDF_REDACT_TEXT_REMOVE,
+    )
+
+
 def _redact_text_page(page: pymupdf.Page, mappings: list[MappingEntry], min_size: float) -> int:
     """文字のあるページ。小さな字で書いたトークンの数を返す。"""
+    _clear_outside(page)
     text, boxes, dirs = _page_chars(page)
     marks = _marks(text, boxes, dirs, mappings)
     if not marks:

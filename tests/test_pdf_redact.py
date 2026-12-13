@@ -313,14 +313,41 @@ def test_hidden_layers_are_shown_and_masked() -> None:
     assert "[PERSON_001]" in _plain(masked.data)
 
 
-def test_text_outside_the_page_stops_the_file() -> None:
-    names = [MappingEntry(token="[PERSON_009]", original="Yamada Taro", type=T.PERSON)]
+def _raw(data: bytes) -> bytes:
+    with pymupdf.open(stream=data, filetype="pdf") as out:
+        return b"".join(
+            out.xref_object(x).encode() + (out.xref_stream(x) or b"")
+            for x in range(1, out.xref_length())
+            if out.xref_object(x)
+        )
+
+
+def test_text_outside_the_page_is_removed() -> None:
     doc = pymupdf.open()
     page = doc.new_page()
-    page.insert_text((72, 100), "visible", fontname="helv")
-    page.insert_text((72, -50), "Yamada Taro", fontname="helv")
-    with pytest.raises(LeakError):
-        redact.mask_bytes(bytes(doc.tobytes()), names, PdfConfig(), None)
+    page.insert_text((72, 100), f"{fx.REDACT_NAME}の件", fontname=fx.FONT)
+    page.insert_text((72, -50), fx.REDACT_NAME, fontname=fx.FONT)  # CIDフォント
+    page.insert_text((700, 100), "Yamada Taro", fontname="helv")
+    names = [*MAPPINGS, MappingEntry(token="[PERSON_009]", original="Yamada Taro", type=T.PERSON)]
+    masked = redact.mask_bytes(bytes(doc.tobytes()), names, PdfConfig(), None).data
+    with pymupdf.open(stream=masked, filetype="pdf") as out:
+        page = out[0]
+        page.set_mediabox(pymupdf.Rect(-2000, -2000, 3000, 3000))
+        shown = page.get_text()
+    assert fx.REDACT_NAME not in shown and "Yamada" not in shown
+    assert b"Yamada" not in _raw(masked)
+
+
+def test_raw_scan_skips_fonts_and_inline_images() -> None:
+    from kakuremino.formats.pdf import scan
+
+    adobe = [MappingEntry(token="[ORG_009]", original="Adobe", type=T.ORG)]
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 100), "日本語", fontname=fx.FONT)
+    assert b"(Adobe)" in _raw(bytes(doc.tobytes()))
+    assert scan.find_raw_leaks(doc, adobe) == []
+    stream = b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x3c\x00 EI (Adobe) Tj <</MCID 0>> BDC"
+    assert [v for _, _, v in scan.strings(stream, content=True)] == [b"Adobe"]
 
 
 def test_structure_and_actual_text_are_removed() -> None:
@@ -338,11 +365,7 @@ def test_structure_and_actual_text_are_removed() -> None:
     masked = redact.mask_bytes(data, names, PdfConfig(), None).data
     with pymupdf.open(stream=masked, filetype="pdf") as out:
         assert out.xref_get_key(out.pdf_catalog(), "StructTreeRoot")[0] == "null"
-        raw = b"".join(
-            out.xref_object(x).encode() + (out.xref_stream(x) or b"")
-            for x in range(1, out.xref_length())
-            if out.xref_object(x)
-        )
+    raw = _raw(masked)
     assert b"Yamada" not in raw and b"ActualText" not in raw
 
 
