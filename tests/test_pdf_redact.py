@@ -258,3 +258,97 @@ def test_tesseract_reads_and_masks_a_scan() -> None:
     again = "\n".join(ln.text for ln in choice.engine.read(png))
     assert fx.REDACT_NAME not in again and fx.REDACT_ORG not in again
     assert io.BytesIO(masked.data).getvalue().startswith(b"%PDF")
+
+
+# --- 1周目のレビューの指摘
+
+
+class BrokenOcr(FakeOcr):
+    name = "broken"
+
+    def read(self, png: bytes) -> list[OcrLine]:
+        raise ocr.OcrError("OCR が時間内に終わりませんでした")
+
+
+def test_ocr_failure_is_a_format_error() -> None:
+    with pytest.raises(FormatError, match="OCRを使えない"):
+        mask_file("s.pdf", fx.scanned_text(), MAPPINGS, PdfConfig(), OcrChoice(BrokenOcr()))
+
+
+def test_changed_reading_stops_the_file() -> None:
+    choice, _ = _fake()
+    doc = read_document("s.pdf", fx.scanned_text(), PdfConfig(), choice)
+    redact.mask_bytes(fx.scanned_text(), MAPPINGS, PdfConfig(), choice, doc.text)
+    with pytest.raises(FormatError, match="読み取り結果がちがう"):
+        redact.mask_bytes(fx.scanned_text(), MAPPINGS, PdfConfig(), choice, "ちがう文字")
+
+
+def _scan_with_hidden_text(hidden: str) -> bytes:
+    doc = pymupdf.open(stream=fx.scanned_text(), filetype="pdf")
+    doc[1].insert_text((72, 700), hidden, fontname=fx.FONT, fontsize=11, render_mode=3)
+    return bytes(doc.tobytes())
+
+
+def test_hidden_text_on_scanned_pages_is_read_and_removed() -> None:
+    data = _scan_with_hidden_text("鈴木一郎")
+    choice, _ = _fake()
+    assert "鈴木一郎" in read_document("s.pdf", data, PdfConfig(), choice).text
+    masked = redact.mask_bytes(data, MAPPINGS, PdfConfig(), choice)
+    with pymupdf.open(stream=masked.data, filetype="pdf") as doc:
+        assert "鈴木一郎" not in doc[1].get_text()  # ページは画像だけに作りなおす
+
+
+def test_hidden_layers_are_shown_and_masked() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    layer = doc.add_ocg("secret", on=False)
+    page.insert_text((72, 100), "visible", fontname="helv")
+    page.insert_text((72, 140), f"{fx.REDACT_NAME}の件", fontname=fx.FONT, oc=layer)
+    data = bytes(doc.tobytes())
+    read = read_document("a.pdf", data, PdfConfig())
+    assert fx.REDACT_NAME in read.text
+    assert any("非表示のレイヤー" in n for n in read.notices)
+    masked = redact.mask_bytes(data, MAPPINGS, PdfConfig(), None)
+    assert fx.REDACT_NAME not in _plain(masked.data)
+    assert "[PERSON_001]" in _plain(masked.data)
+
+
+def test_text_outside_the_page_stops_the_file() -> None:
+    names = [MappingEntry(token="[PERSON_009]", original="Yamada Taro", type=T.PERSON)]
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "visible", fontname="helv")
+    page.insert_text((72, -50), "Yamada Taro", fontname="helv")
+    with pytest.raises(LeakError):
+        redact.mask_bytes(bytes(doc.tobytes()), names, PdfConfig(), None)
+
+
+def test_structure_and_actual_text_are_removed() -> None:
+    names = [MappingEntry(token="[PERSON_009]", original="Yamada Taro", type=T.PERSON)]
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Report by Yamada Taro", fontname="helv")
+    xref = page.get_contents()[0]
+    body = doc.xref_stream(xref)
+    doc.update_stream(xref, b"/Span <</ActualText (Yamada Taro)>> BDC " + body + b" EMC")
+    tree = doc.get_new_xref()
+    doc.update_object(tree, "<< /Type /StructTreeRoot /K << /S /Figure /Alt (Yamada Taro) >> >>")
+    doc.xref_set_key(doc.pdf_catalog(), "StructTreeRoot", f"{tree} 0 R")
+    data = bytes(doc.tobytes())
+    masked = redact.mask_bytes(data, names, PdfConfig(), None).data
+    with pymupdf.open(stream=masked, filetype="pdf") as out:
+        assert out.xref_get_key(out.pdf_catalog(), "StructTreeRoot")[0] == "null"
+        raw = b"".join(
+            out.xref_object(x).encode() + (out.xref_stream(x) or b"")
+            for x in range(1, out.xref_length())
+            if out.xref_object(x)
+        )
+    assert b"Yamada" not in raw and b"ActualText" not in raw
+
+
+def test_raw_scan_reads_pdf_strings() -> None:
+    from kakuremino.formats.pdf import scan
+
+    found = [v for _, _, v in scan.strings(b"(a\\(b\\)) <feff5c71> (x(y)z) <<>> (\\101)")]
+    assert found == [b"a(b)", b"\xfe\xff\x5c\x71", b"x(y)z", b"A"]
+    assert scan.strip_keys(b"<</ActualText (x(y)) /MCID 0>>", (b"ActualText",)) == b"<< /MCID 0>>"

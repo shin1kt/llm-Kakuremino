@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from kakuremino.config import Config
+from kakuremino.formats.base import FormatError
 
 BBox = tuple[float, float, float, float]  # x0, y0, x1, y1（ピクセル）
 OCR_DPI = 300
@@ -29,7 +30,7 @@ VISION_PROMPT = (
 )
 
 
-class OcrError(Exception):
+class OcrError(FormatError):
     """OCR を実行できない。文面は利用者にそのまま見せる（原文を含めない）。"""
 
 

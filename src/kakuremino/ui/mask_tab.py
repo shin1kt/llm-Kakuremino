@@ -266,6 +266,7 @@ def _mask_file(ms: state.MaskState, mappings: list[MappingEntry], config: Config
                 mappings,
                 config.pdf,
                 choose_ocr(config) if pdf else None,
+                ms.text,
             )
     except FormatError as e:
         ms.file_error = str(e)

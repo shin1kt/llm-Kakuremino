@@ -64,6 +64,8 @@ class PdfContent:
     pages: list[Page]
     extras: list[Extra] = field(default_factory=list)
     attachments: int = 0  # 添付ファイルの数（中身は検査しない）
+    # 非表示のレイヤー（OCG）を、すべて表示にして読んだか
+    layers: bool = False
 
 
 BROKEN = "PDFとして読めません。ファイルが壊れていないか確かめてください"

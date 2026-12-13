@@ -21,9 +21,10 @@ from kakuremino.config import PdfConfig
 from kakuremino.formats.base import FormatError, LeakError, MaskedFile
 from kakuremino.formats.pdf import extract
 from kakuremino.formats.pdf.backend import BROKEN
-from kakuremino.formats.pdf.ocr import OCR_DPI, OcrChoice, OcrError, OcrLine, read_cached
+from kakuremino.formats.pdf.ocr import OCR_DPI, OcrChoice, OcrLine
 from kakuremino.formats.pdf.pymupdf_backend import LOCK
-from kakuremino.formats.pdf.sanitize import sanitize
+from kakuremino.formats.pdf.sanitize import expose_layers, sanitize
+from kakuremino.formats.pdf.scan import find_raw_leaks
 from kakuremino.models import MappingEntry
 from kakuremino.normalize import find_word, normalize
 from kakuremino.verify.leak_check import find_leaks
@@ -51,6 +52,10 @@ NO_OCR = "スキャンしたページがあり、OCRを使えないため、マ�
 NO_LOCATION = (
     "スキャンしたページがあり、文字の位置の分からないOCR（ビジョンモデル）で読み取ったため、"
     "マスク済みPDFは作れません。設定の pdf.ocr_engine を tesseract にしてください。"
+)
+CHANGED = (
+    "読みこんだときと、いまの読み取り結果がちがうため（OCR の結果が変わったなど）、"
+    "マスク済みPDFは作れません。もう一度読みこんでから、やりなおしてください。"
 )
 LEAK_HINT = "語が行やページ、段組みをまたいでいるおそれがあります。"
 
@@ -238,25 +243,37 @@ def _redact_text_page(page: pymupdf.Page, mappings: list[MappingEntry], min_size
     return small
 
 
-def _ink(gray: pymupdf.Pixmap, x: int, y0: int, y1: int, vertical: bool) -> bool:
-    """列（縦書きなら行）x の、y0〜y1 の範囲に、字の黒い部分があるか。"""
-    width, samples = gray.width, gray.samples
-    for y in range(max(0, y0), min(y1, gray.height if not vertical else gray.width)):
-        value = samples[y * width + x] if not vertical else samples[x * width + y]
-        if value < 128:
-            return True
-    return False
+@dataclass(frozen=True)
+class _Gray:
+    """白黒にしたページの画像。ピクセルの値はページごとに1回だけ取り出す。"""
+
+    width: int
+    height: int
+    samples: bytes
+
+    @classmethod
+    def of(cls, pix: pymupdf.Pixmap) -> "_Gray":
+        gray = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+        return cls(gray.width, gray.height, bytes(gray.samples))
+
+    def ink(self, x: int, y0: int, y1: int, vertical: bool) -> bool:
+        """列（縦書きなら行）x の、y0〜y1 の範囲に、字の黒い部分があるか。"""
+        if vertical:
+            row = x * self.width
+            return any(v < 128 for v in self.samples[row + max(0, y0) : row + min(y1, self.width)])
+        top, bottom = max(0, y0), min(y1, self.height)
+        return any(self.samples[y * self.width + x] < 128 for y in range(top, bottom))
 
 
 def _snap(
-    gray: pymupdf.Pixmap, lo: float, hi: float, band: tuple[int, int], vertical: bool, limit: float
+    gray: _Gray, lo: float, hi: float, band: tuple[int, int], vertical: bool, limit: float
 ) -> tuple[float, float]:
     """範囲の両端を、字の黒い部分が切れるところまで外へ広げる（limit ピクセルまで）。"""
     size = gray.height if vertical else gray.width
-    start, end = int(lo), int(hi)
-    while start > 0 and lo - start < limit and _ink(gray, start, *band, vertical):
+    start, end = int(lo), min(int(hi), size - 1)
+    while start > 0 and lo - start < limit and gray.ink(start, *band, vertical):
         start -= 1
-    while end < size - 1 and end - hi < limit and _ink(gray, end, *band, vertical):
+    while end < size - 1 and end - hi < limit and gray.ink(end, *band, vertical):
         end += 1
     return float(start), float(end)
 
@@ -267,7 +284,7 @@ def _center(box: BBox | None, vertical: bool) -> float | None:
     return (box[1] + box[3]) / 2 if vertical else (box[0] + box[2]) / 2
 
 
-def _scanned_boxes(line: OcrLine, start: int, end: int, gray: pymupdf.Pixmap) -> BBox | None:
+def _scanned_boxes(line: OcrLine, start: int, end: int, gray: _Gray) -> BBox | None:
     """OCR の行のうち start〜end の文字を塗る範囲（ピクセル）。
 
     Tesseract の文字の位置は数十ピクセルずれることがあるので、となりの文字の中心までを範囲にし、
@@ -294,31 +311,38 @@ def _scanned_boxes(line: OcrLine, start: int, end: int, gray: pymupdf.Pixmap) ->
     return (lo, band[0], hi, band[1])
 
 
+def _native_boxes(page: pymupdf.Page, mappings: list[MappingEntry]) -> list[_Mark]:
+    """スキャンしたページにもともとある文字（見えない文字の層など）の、元の語の場所（ピクセル）。"""
+    text, boxes, dirs = _page_chars(page)
+    matrix = page.rotation_matrix * pymupdf.Matrix(OCR_DPI / 72, OCR_DPI / 72)
+    marks = []
+    for mark in _marks(text, boxes, dirs, mappings):
+        shown = [tuple(pymupdf.Rect(b) * matrix) for b in mark.boxes]
+        marks.append(_Mark(shown, (1, 0), mark.token))
+    return marks
+
+
 def _redact_scanned_page(
     doc: pymupdf.Document,
     index: int,
-    engine: OcrChoice,
+    lines: list[OcrLine],
     mappings: list[MappingEntry],
     min_size: float,
 ) -> int:
-    """スキャンしたページ。OCR の文字の位置で画像を白く塗り、画像だけのページに作りなおす。"""
-    assert engine.engine is not None
+    """スキャンしたページ。OCR の文字の位置で画像を白く塗り、画像だけのページに作りなおす。
+
+    元の語がなくても作りなおす（見えない文字の層などを残さないため）。"""
     page = doc[index]
-    png = bytes(page.get_pixmap(dpi=OCR_DPI).tobytes("png"))
-    lines = read_cached(engine.engine, png)
+    pix = page.get_pixmap(dpi=OCR_DPI)
+    gray = _Gray.of(pix)
     # 行ごとの文字の、ページ全体の文字の中での位置
     offsets, pos = [], 0
     for ln in lines:
         offsets.append(pos)
         pos += len(ln.text) + 1
     text = "\n".join(ln.text for ln in lines)
-    matches = find_matches(text, mappings)
-    if not matches:
-        return 0
-    pix = pymupdf.Pixmap(png)
-    gray = pymupdf.Pixmap(pymupdf.csGRAY, pix)
     marks: list[_Mark] = []
-    for m in matches:
+    for m in find_matches(text, mappings):
         boxes: list[BBox] = []
         for ln, offset in zip(lines, offsets, strict=True):
             start, end = max(m.start, offset) - offset, min(m.end, offset + len(ln.text)) - offset
@@ -327,9 +351,11 @@ def _redact_scanned_page(
         if boxes:
             vertical = all((b[3] - b[1]) > (b[2] - b[0]) * 1.5 for b in boxes)
             marks.append(_Mark(boxes, (0, 1) if vertical else (1, 0), m.token))
+    marks += _native_boxes(page, mappings)
     for mark in marks:
         for x0, y0, x1, y1 in mark.boxes:
-            pix.set_rect(pymupdf.IRect(x0, y0, x1, y1) & pix.irect, (255,) * pix.n)
+            irect = pymupdf.IRect(x0 - OCR_PAD, y0 - OCR_PAD, x1 + OCR_PAD, y1 + OCR_PAD)
+            pix.set_rect(irect & pix.irect, (255,) * pix.n)
     width, height = page.rect.width, page.rect.height
     new = doc.new_page(pno=index, width=width, height=height)
     new.insert_image(new.rect, stream=pix.tobytes("jpeg", jpg_quality=JPEG_QUALITY))
@@ -348,62 +374,87 @@ def _pages(numbers: list[int]) -> str:
 
 
 def mask_bytes(
-    data: bytes, mappings: list[MappingEntry], config: PdfConfig, ocr: OcrChoice | None
+    data: bytes,
+    mappings: list[MappingEntry],
+    config: PdfConfig,
+    ocr: OcrChoice | None,
+    source_text: str | None = None,
 ) -> MaskedFile:
-    """元の語をトークンに置き換えたPDFを作る。元の語が残ったら LeakError。"""
-    content, _ = extract.read_content(data, config)
-    scanned = extract.scanned_pages(content, config)
-    if scanned and (ocr is None or ocr.engine is None):
+    """元の語をトークンに置き換えたPDFを作る。元の語が残ったら LeakError。
+
+    source_text は、検出に使った文字（読みこんだときの読み取り結果）。わたされたら、
+    いま読み取った結果と同じか確かめる（OCR の結果がちがうと、検出していない語が残るため）。
+    """
+    # OCR は PyMuPDF の鍵の外で行う（時間がかかるため）。結果はそのまま黒塗りに使う
+    read = extract.read_content(data, config, ocr=ocr)
+    if read.reason:
+        raise FormatError(NO_OCR.format(reason=read.reason))
+    scanned = extract.scanned_pages(read.content, config)
+    if scanned:
         raise FormatError(NO_OCR.format(reason=ocr.reason if ocr else "OCR を使っていません"))
-    if scanned and ocr is not None and ocr.engine is not None and not ocr.engine.locates:
+    if read.ocr_lines and ocr is not None and ocr.engine is not None and not ocr.engine.locates:
         raise FormatError(NO_LOCATION)
+    if source_text is not None:
+        now = extract.to_document(read.content, config).text
+        if _plain_text(now) != _plain_text(source_text):
+            raise FormatError(CHANGED)
     unreadable = [
         i
-        for i, page in enumerate(content.pages)
-        if i not in scanned and extract.unreadable(page, config)
+        for i, page in enumerate(read.content.pages)
+        if not page.ocr and extract.unreadable(page, config)
     ]
     # PyMuPDF は、別々の文書でも複数のスレッドから同時に使えない
     with LOCK:
         try:
-            out, small, images = _mask(data, mappings, config, ocr, scanned)
-        except (FormatError, OcrError):
+            out, small, images, leftover = _mask(data, mappings, config, read.ocr_lines)
+        except FormatError:
             raise
         except Exception as e:
             raise FormatError(BROKEN) from e
+    if leftover:
+        raise LeakError(leftover, ["PDFの中の文字列"])
 
     # 保存したPDFを読みなおして、元の語が残っていないか確かめる（§8.3 の8・§9.3）
     check = extract.extract_bytes(out, config)
     if leaks := find_leaks(check.text, mappings):
         raise LeakError([m.token for m in leaks], hint=LEAK_HINT)
     notices = []
-    if scanned:
-        notices.append(SCANNED_NOTICE.format(pages=_pages(scanned)))
+    if read.ocr_lines:
+        notices.append(SCANNED_NOTICE.format(pages=_pages(sorted(read.ocr_lines))))
     if images:
         notices.append(IMAGE_NOTICE.format(pages=_pages(images)))
     if unreadable:
         notices.append(UNREADABLE_NOTICE.format(pages=_pages(unreadable)))
     if small:
         notices.append(SMALL_NOTICE.format(n=small))
-    log.event("pdf_mask", pages=len(content.pages), scanned=len(scanned), small=small)
+    log.event("pdf_mask", pages=len(read.content.pages), scanned=len(read.ocr_lines), small=small)
     return MaskedFile(out, notices)
+
+
+def _plain_text(text: str) -> str:
+    return text.replace("\r\n", "\n").strip()
 
 
 def _mask(
     data: bytes,
     mappings: list[MappingEntry],
     config: PdfConfig,
-    ocr: OcrChoice | None,
-    scanned: list[int],
-) -> tuple[bytes, int, list[int]]:
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
-        if doc.needs_pass:
+    ocr_lines: dict[int, list[OcrLine]],
+) -> tuple[bytes, int, list[int], list[str]]:
+    with pymupdf.open(stream=data, filetype="pdf") as original:
+        if original.needs_pass:
             raise FormatError("パスワードのかかったPDFは読めません。解除してから読みこんでください")
+        # 非表示のレイヤーの文字も置き換えられるよう、すべて表示にして読みなおす
+        if expose_layers(original):
+            data = bytes(original.tobytes())
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
         small = 0
         images = []
         for index in range(doc.page_count):
-            if index in scanned:
-                assert ocr is not None
-                small += _redact_scanned_page(doc, index, ocr, mappings, config.min_font_size)
+            if index in ocr_lines:
+                small += _redact_scanned_page(
+                    doc, index, ocr_lines[index], mappings, config.min_font_size
+                )
                 continue
             page = doc[index]
             if page.get_images():
@@ -411,4 +462,7 @@ def _mask(
             small += _redact_text_page(page, mappings, config.min_font_size)
         sanitize(doc)
         out = bytes(doc.tobytes(garbage=4, deflate=True, clean=True))
-    return out, small, images
+    # 文字の読み取りでは見えない場所（構造の情報・ページの外の文字など）も調べる
+    with pymupdf.open(stream=out, filetype="pdf") as saved:
+        leftover = find_raw_leaks(saved, mappings)
+    return out, small, images, leftover

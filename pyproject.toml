@@ -64,6 +64,7 @@ module = [
     "kakuremino.formats.pdf.pymupdf_backend",
     "kakuremino.formats.pdf.redact",
     "kakuremino.formats.pdf.sanitize",
+    "kakuremino.formats.pdf.scan",
     "tests.fixtures.make_fixtures",
     "tests.test_pdf_extract",
     "tests.test_pdf_redact",

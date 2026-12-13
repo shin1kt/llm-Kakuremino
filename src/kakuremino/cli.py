@@ -284,7 +284,7 @@ def mask(
     masked_file = None
     if file_out:
         try:
-            masked_file = mask_file(input_file.name, data, masked.mappings, cfg.pdf, ocr)
+            masked_file = mask_file(input_file.name, data, masked.mappings, cfg.pdf, ocr, text)
         except FormatError as e:
             _fail(f"マスク済みファイルを作れませんでした: {e}")
         for notice in masked_file.notices:

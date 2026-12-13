@@ -35,13 +35,16 @@ def mask_file(
     mappings: list[MappingEntry],
     pdf: PdfConfig | None = None,
     ocr: "OcrChoice | None" = None,
+    source_text: str | None = None,
 ) -> MaskedFile:
-    """入力と同じ形式のマスク済みファイルを作る。作れなければ FormatError（LeakError）。"""
+    """入力と同じ形式のマスク済みファイルを作る。作れなければ FormatError（LeakError）。
+
+    source_text は検出に使った文字。PDF では、いまの読み取り結果と同じか確かめる。"""
     suffix = Path(name).suffix.lower()
     if suffix in PDF_SUFFIXES:
         from kakuremino.formats.pdf import redact
 
-        return redact.mask_bytes(data, mappings, pdf or PdfConfig(), ocr)
+        return redact.mask_bytes(data, mappings, pdf or PdfConfig(), ocr, source_text)
     if suffix in OFFICE_SUFFIXES:
         from kakuremino.formats import office
 

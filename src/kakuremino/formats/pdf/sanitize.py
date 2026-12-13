@@ -2,6 +2,43 @@
 
 import pymupdf
 
+from kakuremino.formats.pdf.scan import strip_keys
+
+# 文字が入る、構造の情報・マーク付きの内容のキー（代替テキスト・置きかえの文字・略語の展開）
+TEXT_KEYS = (b"ActualText", b"Alt", b"E", b"T", b"Lang")
+
+
+def expose_layers(doc: pymupdf.Document) -> bool:
+    """非表示のレイヤー（OCG）の設定を消して、すべて表示にする。消したら True。
+
+    非表示のレイヤーの文字は読み取れないので、マスクの前にすべて見えるようにする。
+    読みなおすまで、文字の読み取りには反映されない。"""
+    catalog = doc.pdf_catalog()
+    if doc.xref_get_key(catalog, "OCProperties")[0] == "null":
+        return False
+    doc.xref_set_key(catalog, "OCProperties", "null")
+    return True
+
+
+def _strip_structure(doc: pymupdf.Document) -> None:
+    """タグ付きPDFの構造の情報と、マーク付きの内容の代替テキストなどを消す。"""
+    catalog = doc.pdf_catalog()
+    for key in ("StructTreeRoot", "MarkInfo"):
+        doc.xref_set_key(catalog, key, "null")
+    keys = tuple(k.decode() for k in TEXT_KEYS if k != b"T")
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_is_stream(xref) and doc.xref_get_key(xref, "Subtype")[1] == "/Form":
+                doc.update_stream(xref, strip_keys(doc.xref_stream(xref) or b"", TEXT_KEYS))
+            for key in keys:
+                if doc.xref_get_key(xref, key)[0] != "null":
+                    doc.xref_set_key(xref, key, "null")
+        except Exception:  # 壊れた・空のオブジェクト
+            continue
+    for page in doc.pages():
+        for xref in page.get_contents():
+            doc.update_stream(xref, strip_keys(doc.xref_stream(xref) or b"", TEXT_KEYS))
+
 
 def sanitize(doc: pymupdf.Document) -> None:
     """メタデータ・しおり・注釈・フォーム・リンク・添付ファイル・JavaScript などを消す。"""
@@ -17,6 +54,7 @@ def sanitize(doc: pymupdf.Document) -> None:
             page.delete_link(link)
     for name in doc.embfile_names():
         doc.embfile_del(name)
+    _strip_structure(doc)
     doc.scrub(
         attached_files=True,
         clean_pages=True,

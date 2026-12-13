@@ -335,7 +335,10 @@ def scanned_pages(content: PdfContent, config: PdfConfig) -> list[int]:
 
 
 def ocr_page(page: Page, lines: list[OcrLine]) -> Page:
-    """OCR の結果を、ページの文字にする。位置はピクセルからポイントにする。"""
+    """OCR の結果を、ページの文字に加える。位置はピクセルからポイントにする。
+
+    ページにもともとある文字（見えない文字の層など）も残す。画像に写っていないので、
+    OCR では読めないため。"""
     scale = 72 / OCR_DPI
     blocks: dict[int, list[Line]] = {}
     for i, line in enumerate(lines):
@@ -350,7 +353,7 @@ def ocr_page(page: Page, lines: list[OcrLine]) -> Page:
         )
         blocks.setdefault(line.block, []).append(Line(" ".join(line.text.split()), bbox))
     return dataclasses.replace(
-        page, blocks=[Block(ls) for ls in blocks.values()], tables=[], ocr=True
+        page, blocks=[*page.blocks, *(Block(ls) for ls in blocks.values())], ocr=True
     )
 
 
@@ -429,6 +432,11 @@ def to_document(content: PdfContent, config: PdfConfig, ocr_reason: str = "") ->
         )
     elif not scanned and pages and not any(_chars(items) for _, items in pages):
         notices.append("PDFから文字を読み取れませんでした。元の資料と見くらべて確かめてください。")
+    if content.layers:
+        notices.append(
+            "PDFに非表示のレイヤーがありました。すべて表示にして読み取りました。"
+            "マスク済みPDFでも、すべてのレイヤーが表示になります。"
+        )
     if content.attachments:
         notices.append(
             f"PDFに添付ファイルが{content.attachments}件あります。添付ファイルの中身は"
@@ -454,14 +462,23 @@ def _default_backend() -> "PyMuPdfBackend":
     return PyMuPdfBackend()
 
 
+@dataclass(frozen=True)
+class ReadResult:
+    content: PdfContent
+    # OCR を使えなかった理由（使えなかったページがなければ空）
+    reason: str = ""
+    # OCR したページ（0から数えた番号）ごとの結果
+    ocr_lines: dict[int, list[OcrLine]] = dataclasses.field(default_factory=dict)
+
+
 def read_content(
     data: bytes,
     config: PdfConfig,
     backend: PdfBackend | None = None,
     ocr: OcrChoice | None = None,
     renderer: PageRenderer | None = None,
-) -> tuple[PdfContent, str]:
-    """PDF を読み、スキャンしたページを OCR する。（内容, OCR を使えなかった理由）を返す。
+) -> ReadResult:
+    """PDF を読み、スキャンしたページを OCR する。
 
     ocr が None なら OCR しない。renderer を省くと、既定のバックエンドで画像にする。
     """
@@ -476,18 +493,20 @@ def read_content(
         raise FormatError("PDFにページがありません")
     scanned = scanned_pages(content, config) if ocr is not None else []
     if not scanned:
-        return content, ""
+        return ReadResult(content)
     if ocr is None or ocr.engine is None or painter is None:
-        return content, ocr.reason if ocr else ""
+        return ReadResult(content, ocr.reason if ocr else "")
     pages = list(content.pages)
     reason = ""
+    found: dict[int, list[OcrLine]] = {}
     for i in scanned:
         try:
             png = painter.render(data, i, OCR_DPI)
-            pages[i] = ocr_page(pages[i], read_cached(ocr.engine, png))
+            found[i] = read_cached(ocr.engine, png)
+            pages[i] = ocr_page(pages[i], found[i])
         except (OcrError, PdfReadError) as e:
             reason = str(e)
-    return dataclasses.replace(content, pages=pages), reason
+    return ReadResult(dataclasses.replace(content, pages=pages), reason, found)
 
 
 def extract_bytes(
@@ -497,9 +516,9 @@ def extract_bytes(
     ocr: OcrChoice | None = None,
     renderer: PageRenderer | None = None,
 ) -> ExtractedDoc:
-    content, reason = read_content(data, config, backend, ocr, renderer)
+    read = read_content(data, config, backend, ocr, renderer)
     try:
-        return to_document(content, config, reason)
+        return to_document(read.content, config, read.reason)
     except Exception as e:
         # 座標がおかしいなど、開けても中身が壊れていることがある
         raise FormatError(BROKEN) from e
