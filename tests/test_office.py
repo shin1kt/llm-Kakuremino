@@ -452,3 +452,152 @@ def _add_part(data: bytes, name: str, xml: str) -> bytes:
             out.writestr(info, src.read(info))
         out.writestr(name, xml)
     return buf.getvalue()
+
+
+# --- 2周目のレビューの指摘
+
+
+def test_custom_xml_values_are_masked() -> None:
+    item = (
+        '<CoverPageProperties xmlns="http://schemas.microsoft.com/office/2006/coverPageProps">'
+        f"<CompanyPhone>{fx.PHONE}</CompanyPhone><CompanyAddress>{fx.ORG} 本社</CompanyAddress>"
+        "<PublishDate>2024-01-01</PublishDate></CoverPageProperties>"
+    )
+    data = _add_part(fx.docx_paragraphs("a"), "customXml/item9.xml", item)
+    extras = extract_bytes("a.docx", data).extras
+    assert f"埋め込みデータ: {fx.PHONE}" in extras
+    assert not any("2024-01-01" in e for e in extras)
+    raw = _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+    assert fx.PHONE not in raw and fx.ORG not in raw
+
+
+def test_excel_filters_validation_and_pivot_items_are_masked() -> None:
+    extra = (
+        f'<autoFilter ref="A1:B2"><filterColumn colId="1"><filters><filter val="{fx.PERSON}"/>'
+        "</filters></filterColumn></autoFilter>"
+    )
+    validation = (
+        '<dataValidations count="1"><dataValidation type="list" sqref="C1" '
+        f'prompt="{fx.AUTHOR}に確認"><formula1>"{fx.PERSON},{fx.NOTE}"</formula1>'
+        '</dataValidation><dataValidation type="list" sqref="C2"><formula1>$A$1:$A$2</formula1>'
+        "</dataValidation></dataValidations>"
+    )
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml",
+        lambda x: x.replace("</sheetData>", "</sheetData>" + extra).replace(
+            "<pageMargins", validation + "<pageMargins"
+        ),
+    )
+    extras = "\n".join(extract_bytes("a.xlsx", data).extras)
+    assert f"フィルターの値: {fx.PERSON}" in extras
+    assert f"入力規則の選択肢: {fx.PERSON},{fx.NOTE}" in extras
+    masked = mask_bytes("a.xlsx", data, MAPPINGS).data
+    raw = re.sub(r"<f>.*?</f>", "", _all_xml(masked))
+    for word in (fx.PERSON, fx.NOTE, fx.AUTHOR):
+        assert word not in raw
+    assert "<formula1>$A$1:$A$2</formula1>" in raw  # 参照の数式は書きかえない
+    load_workbook(io.BytesIO(masked))
+
+
+def test_word_cells_inside_content_controls_are_read() -> None:
+    table = (
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>氏名</w:t></w:r></w:p></w:tc>"
+        f"<w:sdt><w:sdtContent><w:tc><w:p><w:r><w:t>{fx.PERSON}</w:t></w:r></w:p></w:tc>"
+        "</w:sdtContent></w:sdt></w:tr></w:tbl>"
+    )
+    data = fx.patch(
+        fx.docx_paragraphs("a"),
+        "word/document.xml",
+        lambda x: x.replace("<w:sectPr", table + "<w:sectPr", 1),
+    )
+    assert f"| 氏名 | {fx.PERSON} |" in extract_bytes("a.docx", data).body
+    assert fx.PERSON not in _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+
+
+def test_nested_table_rows_are_not_outer_rows() -> None:
+    doc = Document()
+    outer = doc.add_table(rows=1, cols=2)
+    outer.cell(0, 0).text = "外"
+    outer.cell(0, 1).add_table(rows=2, cols=1).cell(1, 0).text = "内"
+    buf = io.BytesIO()
+    doc.save(buf)
+    body = extract_bytes("a.docx", buf.getvalue()).body
+    assert body.count("| 外 |") == 1
+    assert len([ln for ln in body.splitlines() if ln.startswith("|")]) == 2
+
+
+def test_hyperlink_list_in_app_properties_is_removed() -> None:
+    links = (
+        '<HLinks><vt:vector size="1" baseType="variant" xmlns:vt="http://schemas.openxml'
+        f'formats.org/officeDocument/2006/docPropsVTypes"><vt:variant><vt:lpwstr>mailto:{fx.EMAIL}'
+        "</vt:lpwstr></vt:variant></vt:vector></HLinks><Template>山田用.dotx</Template>"
+    )
+    data = fx.patch(
+        fx.docx_file(),
+        "docProps/app.xml",
+        lambda x: x.replace("</Properties>", links + "</Properties>"),
+    )
+    raw = _all_xml(mask_bytes("a.docx", data, MAPPINGS).data)
+    assert fx.EMAIL not in raw and "山田用" not in raw
+
+
+def test_tab_stops_are_not_text() -> None:
+    tabs = (
+        '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="left" w:pos="1440"/>'
+        "</w:tabs></w:pPr><w:r><w:t>Hello</w:t><w:tab/><w:t>World</w:t></w:r></w:p>"
+    )
+    data = fx.patch(
+        fx.docx_paragraphs("a"),
+        "word/document.xml",
+        lambda x: x.replace("<w:sectPr", tabs + "<w:sectPr", 1),
+    )
+    assert "\nHello\tWorld" in extract_bytes("a.docx", data).body
+
+
+def test_validation_and_conditional_format_references_follow_sheets() -> None:
+    rules = (
+        f'<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>'
+        f"'{fx.PERSON}'!$A$1&gt;0</formula></cfRule></conditionalFormatting>"
+        f'<dataValidations count="1"><dataValidation type="list" sqref="B1"><formula1>'
+        f"{fx.PERSON}!$A$1:$A$5</formula1></dataValidation></dataValidations>"
+    )
+    data = _xlsx_with(
+        "xl/worksheets/sheet3.xml", lambda x: x.replace("<pageMargins", rules + "<pageMargins", 1)
+    )
+    raw = _all_xml(mask_bytes("a.xlsx", data, MAPPINGS).data)
+    assert "<formula>'［PERSON_001］'!$A$1&gt;0</formula>" in raw
+    assert "<formula1>'［PERSON_001］'!$A$1:$A$5</formula1>" in raw
+
+
+def test_structured_references_follow_column_names() -> None:
+    data = _xlsx_with(
+        "xl/worksheets/sheet2.xml",
+        lambda x: x.replace(
+            "</sheetData>",
+            f'<row r="5"><c r="A5"><f>SUM(Members[{fx.PERSON}])</f></c></row></sheetData>',
+        ),
+    )
+    masked = mask_bytes("a.xlsx", data, MAPPINGS).data
+    assert "<f>SUM(Members['[PERSON_001']])</f>" in _all_xml(masked)
+    restored, _ = restore_bytes("a.xlsx", masked, MAPPINGS)
+    assert f"<f>SUM(Members[{fx.PERSON}])</f>" in _all_xml(restored)
+
+
+def test_long_sheet_names_are_cut_outside_tokens() -> None:
+    long_name = "あ" * 20 + fx.PERSON + "い" * 6  # 30文字。トークンにすると38文字
+    data = _xlsx_with(
+        "xl/workbook.xml", lambda x: x.replace(f'name="{fx.PERSON}"', f'name="{long_name}"')
+    )
+    masked = mask_bytes("a.xlsx", data, MAPPINGS)
+    name = load_workbook(io.BytesIO(masked.data)).sheetnames[0]
+    assert name == "あ" * 20  # トークンの途中では切らない
+    assert any("31文字を超えた" in n for n in masked.notices)
+
+
+def _docx_with(xml: str) -> bytes:
+    """本文の末尾に XML を入れた Word ファイル。"""
+    return fx.patch(
+        fx.docx_paragraphs("a"),
+        "word/document.xml",
+        lambda x: x.replace("<w:sectPr", xml + "<w:sectPr", 1),
+    )

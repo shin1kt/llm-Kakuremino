@@ -179,7 +179,7 @@ def clear_people(pkg: Package) -> None:
         for el in list(root):
             if el.tag in PEOPLE:
                 el.text = ""
-            elif el.tag in (q(EP, "TitlesOfParts"), q(EP, "HeadingPairs")):
+            elif el.tag in _DROPPED:
                 root.remove(el)
     # コメントの作成者のアカウント（「S::taro@example.com::…」のような ID）
     for name in pkg.names:
@@ -191,11 +191,42 @@ def clear_people(pkg: Package) -> None:
 
 
 _PEOPLE_PARTS = ("people.xml", "authors.xml", "commentAuthors.xml")
+# マスクしたファイルから消すもの。シート名・スライドの題名の一覧、リンク先の一覧、
+# リンクの基準の場所、テンプレートの名前（アプリが保存しなおすと作りなおされる）
+_DROPPED = tuple(
+    q(EP, n) for n in ("TitlesOfParts", "HeadingPairs", "HLinks", "HyperlinkBase", "Template")
+)
+
+
+def read_custom_xml(pkg: Package, content: Content) -> None:
+    """customXml の値（表紙の会社名・住所や、SharePoint の担当者など）。
+
+    Word の内容コントロールはここの値と結びついていて、開いたときに本文へ書きもどされる。
+    ID や日付・数字だけの値は、本文以外の情報には出さない（置き換えの対象にはする）。
+    """
+    for name in pkg.xml_parts("customXml/item"):
+        if name.rsplit("/", 1)[-1].startswith("itemProps"):
+            continue
+        for el in pkg.xml(name).iter():
+            if not isinstance(el.tag, str) or not (el.text or "").strip() or len(el):
+                continue
+            content.pieces.append(text_piece(el))
+            if not _PLAIN_VALUE.fullmatch(el.text or ""):
+                content.extra("埋め込みデータ", el.text or "")
+
+
+# GUID・日時・真偽値・短い数字。電話番号などは出す
+_PLAIN_VALUE = re.compile(
+    r"\s*(?:\{?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}?"
+    r"|\d{4}-\d\d-\d\d(?:T[\d:.]+(?:Z|[+-]\d\d:\d\d)?)?|true|false|\d{1,4})?\s*",
+    re.I,
+)
 
 
 def read_common(pkg: Package, content: Content) -> None:
     read_diagrams(pkg, content)
     read_shape_names(pkg, content)
+    read_custom_xml(pkg, content)
     read_properties(pkg, content)
     read_links(pkg, content)
     check_embedded(pkg, content)

@@ -9,11 +9,14 @@ from kakuremino.formats.base import FormatError
 from kakuremino.formats.office.common import Content, drawing_pieces, q, read_common
 from kakuremino.formats.office.package import BROKEN, OFFICE_REL, Package
 from kakuremino.formats.office.pieces import Piece, Slot, coded_piece, text_piece
+from kakuremino.tokens import FUZZY_TOKEN
 
 S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 TC = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"
 X15AC = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"
+X14 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+XM = "http://schemas.microsoft.com/office/excel/2006/main"
 
 # ヘッダー・フッターの書式コード（&L・&"フォント名"・&12 など）
 HEADER_CODE = re.compile(r'&(?:"[^"]*"|\d+|K[0-9A-Fa-f]{6}|K\d\d[+-]\d{3}|.)', re.S)
@@ -31,6 +34,10 @@ FORMULA_TEXT = (
     "確かめてください。"
 )
 EXTERNAL = "ほかのブックへのリンクがあります。リンク先の値（キャッシュ）は確かめていません。"
+SHEET_CUT = (
+    "シート名{n}件が、トークンにすると31文字を超えたため、後ろを切りました。"
+    "切った部分は復元でもどりません。"
+)
 
 
 @dataclass
@@ -41,6 +48,8 @@ class Book:
     sheets: dict[str, etree._Element] = field(default_factory=dict)
     old_names: list[str] = field(default_factory=list)
     numbers: list[tuple[etree._Element, Piece]] = field(default_factory=list)
+    # テーブルの列（テーブル名, 列の要素, 書きかえる前の列名）
+    columns: list[tuple[str, etree._Element, str]] = field(default_factory=list)
 
 
 def _string_piece(si: etree._Element) -> Piece:
@@ -93,7 +102,7 @@ def read(pkg: Package) -> tuple[Content, Book]:
         book.sheets[name] = pkg.xml(target)
         content.body.append(f"## {name}")
         content.body.append(_read_sheet(pkg, target, strings, content, book))
-    _read_other(pkg, content)
+    _read_other(pkg, content, book)
     read_common(pkg, content)
     if any(n.startswith("xl/externalLinks/") for n in pkg.names):
         content.notices.append(EXTERNAL)
@@ -131,6 +140,14 @@ def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, b
             content.pieces.append(piece)
             shown = " ".join(s.text for s in piece.slots if s.fixed is None)
             content.extra("ヘッダー・フッター", shown)
+    _read_filters(root, content)
+    for validation in root.iter(q(S, "dataValidation"), q(X14, "dataValidation")):
+        for attr in ("promptTitle", "prompt", "errorTitle", "error"):
+            if validation.get(attr):
+                content.pieces.append(text_piece(validation, attr))
+                content.extra("入力規則のメッセージ", validation.get(attr, ""))
+        for formula in validation.iter(q(S, "formula1"), q(XM, "f")):
+            _read_literal(formula, "入力規則の選択肢", content)
     for typ, target, ext in pkg.rels(part).values():
         if ext or not pkg.has(target):
             continue
@@ -154,7 +171,26 @@ def _read_sheet(pkg: Package, part: str, strings: list[str], content: Content, b
     return "\n".join(lines)
 
 
-def _read_other(pkg: Package, content: Content) -> None:
+def _read_filters(root: etree._Element, content: Content) -> None:
+    """フィルターで選んだ値。セルの値の写しが入っている。"""
+    for el in root.iter(q(S, "filter"), q(S, "customFilter")):
+        if el.get("val"):
+            content.pieces.append(text_piece(el, "val"))
+            content.extra("フィルターの値", el.get("val", ""))
+
+
+def _read_literal(el: etree._Element, label: str, content: Content) -> None:
+    """数式が文字列だけ（「"山田,鈴木"」のような選択肢の一覧）なら、書きかえの対象にする。
+
+    参照（「$A$1」）を含む数式は、数字の置き換えで壊れるので対象にしない。
+    """
+    text = (el.text or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"' and '"' not in text[1:-1].replace('""', ""):
+        content.pieces.append(text_piece(el))
+        content.extra(label, text[1:-1])
+
+
+def _read_other(pkg: Package, content: Content, book: Book) -> None:
     lines = []
     for name in pkg.xml_parts("xl/drawings/drawing"):
         for piece in drawing_pieces(pkg.xml(name)):
@@ -163,8 +199,17 @@ def _read_other(pkg: Package, content: Content) -> None:
     content.section("図形の文字", lines)
     # テーブルの列名は見出しのセルと同じでないといけないので、セルといっしょに書きかえる
     for name in pkg.xml_parts("xl/tables/"):
-        for col in pkg.xml(name).iter(q(S, "tableColumn")):
+        table = pkg.xml(name)
+        for col in table.iter(q(S, "tableColumn")):
             content.pieces.append(text_piece(col, "name"))
+            book.columns.append((table.get("name", ""), col, col.get("name", "")))
+        _read_filters(table, content)
+    # ピボットテーブルの項目名
+    for name in pkg.xml_parts("xl/pivotTables/"):
+        for item in pkg.xml(name).iter(q(S, "item")):
+            if item.get("n"):
+                content.pieces.append(text_piece(item, "n"))
+                content.extra("ピボットテーブルの項目名", item.get("n", ""))
     # ピボットテーブルのキャッシュには、元のセルの値の写しが入っている
     for name in pkg.xml_parts("xl/pivotCache/"):
         for el in pkg.xml(name).iter(q(S, "s")):
@@ -173,15 +218,28 @@ def _read_other(pkg: Package, content: Content) -> None:
             content.pieces.append(text_piece(el, "name"))
 
 
-def _sheet_name(name: str, used: set[str]) -> str:
-    name = name.translate(_SHEET_CHARS).strip("'")[:SHEET_NAME_MAX] or "Sheet"
-    base, n = name, 2
-    while name.lower() in used:
+def _cut(name: str, limit: int) -> str:
+    """limit 文字までに切る。トークンの途中では切らない（復元できなくなるため）。"""
+    if len(name) <= limit:
+        return name
+    cut = limit
+    for m in FUZZY_TOKEN.finditer(name):
+        if m.start() < cut < m.end():
+            cut = m.start()
+    return name[:cut]
+
+
+def _sheet_name(name: str, used: set[str]) -> tuple[str, bool]:
+    """シート名に使える形にする。後ろを切ったら True も返す。"""
+    clean = name.translate(_SHEET_CHARS).strip("'")
+    new = _cut(clean, SHEET_NAME_MAX) or "Sheet"
+    n = 2
+    while new.lower() in used:
         suffix = f"({n})"
-        name = base[: SHEET_NAME_MAX - len(suffix)] + suffix
+        new = _cut(clean, SHEET_NAME_MAX - len(suffix)) + suffix
         n += 1
-    used.add(name.lower())
-    return name
+    used.add(new.lower())
+    return new, len(new) < len(clean)
 
 
 def _ref_pattern(name: str) -> re.Pattern[str]:
@@ -202,9 +260,7 @@ def _rename_references(pkg: Package, book: Book, renames: dict[str, str]) -> Non
             text = pattern.sub(repl.replace("\\", "\\\\"), text)
         return text
 
-    formulas: list[etree._Element] = []
-    for root in book.sheets.values():
-        formulas.extend(root.iter(q(S, "f")))
+    formulas = _formulas(pkg, book)
     formulas.extend(pkg.xml(book.workbook).iter(q(S, "definedName")))
     for name in pkg.xml_parts("xl/charts/"):
         formulas.extend(pkg.xml(name).iter(q(C, "f")))
@@ -222,6 +278,43 @@ def _rename_references(pkg: Package, book: Book, renames: dict[str, str]) -> Non
                 src.set("sheet", renames[src.get("sheet", "")])
 
 
+def _formulas(pkg: Package, book: Book) -> list[etree._Element]:
+    """数式の入る要素（セル・名前の定義・入力規則・条件付き書式・グラフ・テーブルの列）。"""
+    formulas: list[etree._Element] = []
+    for root in book.sheets.values():
+        formulas.extend(
+            root.iter(q(S, "f"), q(S, "formula"), q(S, "formula1"), q(S, "formula2"), q(XM, "f"))
+        )
+    for name in pkg.xml_parts("xl/tables/"):
+        formulas.extend(
+            pkg.xml(name).iter(q(S, "calculatedColumnFormula"), q(S, "totalsRowFormula"))
+        )
+    return formulas
+
+
+def _escape_column(name: str) -> str:
+    """構造化参照の列名で、記号の前に「'」をつける。"""
+    return re.sub(r"(['#\[\]])", r"'\1", name)
+
+
+def _rename_columns(pkg: Package, book: Book) -> None:
+    """テーブルの列名を変えたら、数式の構造化参照（Table1[列名]・[@列名]）も書きかえる。"""
+    renames = [
+        (table, _escape_column(old), _escape_column(col.get("name", "")))
+        for table, col, old in book.columns
+        if col.get("name", "") != old
+    ]
+    if not renames:
+        return
+    for el in _formulas(pkg, book):
+        text = el.text or ""
+        for table, old, new in renames:
+            if table not in text and "[@" not in text and "[#This Row]" not in text:
+                continue
+            text = text.replace(f"[@{old}]", f"[@[{new}]]").replace(f"[{old}]", f"[{new}]")
+        el.text = text or el.text
+
+
 def _number(text: str) -> str | None:
     plain = text.replace(",", "").strip()
     try:
@@ -234,17 +327,20 @@ def _number(text: str) -> str | None:
 def after_edit(pkg: Package, content: Content, book: Book, masking: bool) -> list[str]:
     notices: list[str] = []
     sheets = list(pkg.xml(book.workbook).iter(q(S, "sheet")))
-    used: set[str] = set()
+    pairs = list(zip(sheets, book.old_names, strict=True))
+    used = {old.lower() for sheet, old in pairs if sheet.get("name") == old}
     renames: dict[str, str] = {}
-    for sheet, old in zip(sheets, book.old_names, strict=True):
-        new = sheet.get("name", "")
-        if new != old:
-            new = _sheet_name(new, used)
+    cut = 0
+    for sheet, old in pairs:
+        if sheet.get("name") != old:
+            new, shortened = _sheet_name(sheet.get("name", ""), used)
+            cut += shortened
             sheet.set("name", new)
             renames[old] = new
-        else:
-            used.add(new.lower())
+    if cut and masking:
+        notices.append(SHEET_CUT.format(n=cut))
     _rename_references(pkg, book, renames)
+    _rename_columns(pkg, book)
 
     converted = 0
     for cell, piece in book.numbers:

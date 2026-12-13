@@ -41,6 +41,10 @@ def paragraph_piece(p: etree._Element) -> Piece:
     for el in p.iter(T, *_SEPARATORS):
         if _nearest_p(el) is not p:
             continue
+        parent = el.getparent()
+        # 段落の書式のタブ位置（w:pPr/w:tabs/w:tab）は文字ではない
+        if el.tag != T and (parent is None or parent.tag != q(W, "r")):
+            continue
         if el.tag == T:
             slots.append(Slot(el, preserve=True))
         else:
@@ -61,6 +65,13 @@ def _paragraphs(p: etree._Element) -> Iterator[str]:
             yield from _paragraphs(inner)
 
 
+def _nearest(element: etree._Element, tag: str) -> etree._Element | None:
+    parent = element.getparent()
+    while parent is not None and parent.tag != tag:
+        parent = parent.getparent()
+    return parent
+
+
 def _cell_text(tc: etree._Element) -> str:
     texts: list[str] = []
     for el in tc:
@@ -72,8 +83,11 @@ def _block_lines(el: etree._Element) -> Iterator[str]:
     if el.tag == P:
         yield from _paragraphs(el)
     elif el.tag == TBL:
+        # 行やセルが内容コントロール（w:sdt）に包まれていることがある。入れ子の表の行は除く
         rows = [
-            [_cell_text(tc) for tc in tr.iter(TC) if tc.getparent() is tr] for tr in el.iter(TR)
+            [_cell_text(tc) for tc in tr.iter(TC) if _nearest(tc, TR) is tr]
+            for tr in el.iter(TR)
+            if _nearest(tr, TBL) is el
         ]
         rows = [r for r in rows if any(r)]
         if rows:
