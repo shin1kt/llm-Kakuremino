@@ -115,8 +115,8 @@ def _squeeze(text: str) -> str:
     return "".join(nfkc(text).split())
 
 
-def _table_text(table: Table) -> str:
-    return "".join(c or "" for row in table.rows for c in row)
+def _cell_texts(table: Table) -> list[str]:
+    return [_squeeze(c) for row in table.rows for c in row if c]
 
 
 def table_markdown(table: Table) -> str:
@@ -148,15 +148,20 @@ def _block_item(block: Block) -> _Item:
 def _page_items(page: Page) -> list[_Item]:
     """表と、表の外にある本文の段落。表のセルに入った文字は、表のほうにだけ入れる。
 
-    表の枠の中でも、セルに入らなかった文字（枠の中の注記など）は本文に残す。
+    表の枠の中でも、1つのセルに入らなかった文字（枠の中の注記など）は本文に残す。
     """
-    tables = [(t.bbox, table_markdown(t), _squeeze(_table_text(t))) for t in page.tables]
+    tables = [(t.bbox, table_markdown(t), _cell_texts(t)) for t in page.tables]
     tables = [t for t in tables if t[1]]
     items = [_Item(bbox, md, multiline=True) for bbox, md, _ in tables]
 
     def in_table(line: Line) -> bool:
+        # 1つのセルに収まっているときだけ。セルの境目で分かれた語（「山田」「太郎」）は、
+        # 本文の行にも残して、つながった形で検出できるようにする
         key = _squeeze(line.text)
-        return any(_inside(line.bbox, bbox) and key in text for bbox, _, text in tables)
+        return any(
+            _inside(line.bbox, bbox) and any(key in cell for cell in cells)
+            for bbox, _, cells in tables
+        )
 
     for block in page.blocks:
         lines = [ln for ln in block.lines if not in_table(ln)]
@@ -369,6 +374,8 @@ def extract_bytes(
         content = (backend or _default_backend()).read(data)
     except PdfReadError as e:
         raise FormatError(str(e)) from e
+    if not content.pages:
+        raise FormatError("PDFにページがありません")
     try:
         return to_document(content, config)
     except Exception as e:

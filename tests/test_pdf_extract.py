@@ -407,3 +407,20 @@ def test_wrapped_email_in_paragraph_is_joined() -> None:
     body = body_of(page_of(block))
     assert "sato@example.com まで" in body
     assert "TEL 03-1234-5678 です。\nお願いします。" in body
+
+
+def test_word_split_across_cells_stays_in_body() -> None:
+    table = Table((50, 100, 400, 300), [["氏名", "山田", "太郎"]])
+    page = page_of(Block([line("山田太郎", 60, 150, 200, 162)]), tables=[table])
+    body = body_of(page)
+    assert "| 氏名 | 山田 | 太郎 |" in body
+    assert "\n山田太郎" in body
+
+
+def test_pdf_without_pages_is_reported() -> None:
+    class Backend:
+        def read(self, data: bytes) -> PdfContent:
+            return PdfContent([])
+
+    with pytest.raises(FormatError, match="ページがありません"):
+        extract.extract_bytes(b"", PdfConfig(), Backend())
