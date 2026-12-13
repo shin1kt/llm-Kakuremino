@@ -54,21 +54,31 @@ def _settings_panel(config: Config) -> None:
 def _load_upload(config: Config) -> None:
     upload = st.session_state.upload
     if upload is None:
+        st.session_state.input_doc = None
         return
     try:
         doc = read_document(upload.name, upload.getvalue(), config.pdf)
     except FormatError as e:
         st.session_state.upload_error = str(e)
+        st.session_state.input_doc = None
         return
     st.session_state.input_text = doc.text
     st.session_state.input_file = upload.name
     st.session_state.input_doc = doc
 
 
-def _loaded_doc() -> ExtractedDoc | None:
-    """最後に読みこんだファイル。読みこんだ後に文章を書きかえても、注意は残す。"""
+def _loaded_doc(text: str) -> ExtractedDoc | None:
+    """最後に読みこんだファイル。いまの文章がそのファイルから来たものでなければ None。
+
+    少し書きかえただけなら、ファイルの注意（OCR が必要など）は残す。
+    文章の行の半分以上が残っていれば、そのファイルから来たものとみなす。
+    """
     doc = st.session_state.get("input_doc")
-    return doc if isinstance(doc, ExtractedDoc) else None
+    if not isinstance(doc, ExtractedDoc):
+        return None
+    lines = {ln.strip() for ln in doc.text.splitlines() if ln.strip()}
+    now = {ln.strip() for ln in text.splitlines()}
+    return doc if lines and len(lines & now) * 2 >= len(lines) else None
 
 
 def _extras_start(text: str) -> int | None:
@@ -94,7 +104,7 @@ def _render_input(config: Config) -> None:
         if error := st.session_state.pop("upload_error", None):
             st.error(error)
         text = st.text_area("または、文章をはりつける", height=320, key="input_text")
-        if doc := _loaded_doc():
+        if doc := _loaded_doc(text):
             for notice in doc.notices:
                 st.warning(notice, icon="⚠️")
         if st.button("かくす言葉をさがす", type="primary", disabled=not text.strip()):
@@ -119,7 +129,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
     old = state.mask()
     same = old.text == text
     manual = [s for s in old.spans if same and s.source is Source.MANUAL]
-    doc = _loaded_doc()
+    doc = _loaded_doc(text)
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,

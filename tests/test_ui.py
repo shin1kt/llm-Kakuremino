@@ -150,7 +150,8 @@ def test_broken_pdf_shows_error(at: AppTest) -> None:
 
 def test_notices_and_extras_survive_editing(at: AppTest) -> None:
     at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
-    at.text_area(key="input_text").set_value("書きかえた文章").run()
+    scanned = at.text_area(key="input_text").value or ""
+    at.text_area(key="input_text").set_value(scanned + "\n書きたした文章").run()
     click(at, "かくす言葉をさがす")
     assert any("OCRが必要です" in w.value for w in at.warning)
 
@@ -160,4 +161,18 @@ def test_notices_and_extras_survive_editing(at: AppTest) -> None:
     at.text_area(key="input_text").set_value("追記\n" + text.replace("\r", "")).run()
     click(at, "かくす言葉をさがす")
     assert any("本文以外の情報" in m.value for m in at.markdown)
+    assert not any("OCRが必要です" in w.value for w in at.warning)
+
+
+def test_notices_are_dropped_for_unrelated_text(at: AppTest) -> None:
+    at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
+    at.text_area(key="input_text").set_value(TEXT).run()
+    assert not any("OCRが必要です" in w.value for w in at.warning)
+    click(at, "かくす言葉をさがす")
+    assert not any("OCRが必要です" in w.value for w in at.warning)
+
+
+def test_failed_upload_drops_previous_notices(at: AppTest) -> None:
+    at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
+    at.file_uploader[0].upload("b.pdf", b"%PDF broken", "application/pdf").run()
     assert not any("OCRが必要です" in w.value for w in at.warning)

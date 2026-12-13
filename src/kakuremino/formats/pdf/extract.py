@@ -4,6 +4,7 @@
 スキャンページの判定を行い、ページ区切りを入れた Markdown にする。
 """
 
+import math
 import re
 import statistics
 from collections import Counter
@@ -63,22 +64,37 @@ def _inside(bbox: BBox, area: BBox) -> bool:
     return area[0] - 1 <= cx <= area[2] + 1 and area[1] - 1 <= cy <= area[3] + 1
 
 
-def _join_lines(text: str) -> str:
-    """セルの中の改行をつなぐ。日本語どうしの間は詰め、英数字の間は空白にする。
+# この文字をふくむ英数字の語は、メールアドレス・URL・電話番号などの途中とみなす
+_JOINED_TOKEN = re.compile(r"[@./:\-_~%+=#?&\d]")
 
-    縦書きのセルは1字ずつ改行されて取り出されるので、詰めないと「山 田 太 郎」になる。
+
+def _joint(before: str, after: str) -> str:
+    """セルの中の改行の位置に入れる文字。
+
+    日本語どうしの間は詰める（縦書きのセルは1字ずつ改行されて取り出され、詰めないと
+    「山 田 太 郎」になる）。英数字どうしは空白にするが、メールアドレスや電話番号の途中
+    （「sato@exam」「03-1234-」）なら詰める。空白が入ると検出できなくなるため。
     """
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not (before[-1].isascii() or after[0].isascii()):
+        return ""
+    if before[-1].isascii() and after[0].isascii():
+        last, first = before.split()[-1], after.split()[0]
+        if _JOINED_TOKEN.search(last) or first[0] in "@./:-_":
+            return ""
+    return " "
+
+
+def _join_lines(text: str) -> str:
+    lines = [" ".join(ln.split()) for ln in text.splitlines() if ln.strip()]
     out = ""
     for ln in lines:
-        if out and (out[-1].isascii() or ln[0].isascii()):
-            out += " "
-        out += " ".join(ln.split())
+        out += (_joint(out, ln) if out else "") + ln
     return out
 
 
 def _cell(value: str | None) -> str:
-    return _join_lines(value or "").replace("|", r"\|")
+    # 「|」は表の区切りになるので全角にする。NFKC で「|」にもどるので、検出には影響しない
+    return _join_lines(value or "").replace("|", "｜")
 
 
 def _squeeze(text: str) -> str:
@@ -201,12 +217,19 @@ def _page_number_in(number: int) -> re.Pattern[str]:
     )
 
 
-def _margin_key(item: _Item, number: int) -> tuple[int, int, str]:
-    # 位置は少しずれても同じとみなし、ページ番号の違いだけは無視する。
-    # 金額や日付の中の数字（「1,000円」「1月1日」）は、ページ番号とみなさない
-    marked = _page_number_in(number).sub("#", nfkc(item.text), count=1)
-    shape = "".join(marked.split())
-    return round(item.bbox[0] / 10), round(item.bbox[1] / 10), shape
+_MarginKey = tuple[int, int, str]
+
+
+def _margin_keys(item: _Item, number: int) -> tuple[_MarginKey, _MarginKey]:
+    """ヘッダー・フッターの比較に使うキー（文字列そのまま、ページ番号を無視したもの）。
+
+    位置は少しずれても同じとみなす。金額や日付の中の数字（「1,000円」「1月1日」）は、
+    ページ番号とみなさない。
+    """
+    pos = round(item.bbox[0] / 10), round(item.bbox[1] / 10)
+    text = nfkc(item.text)
+    shape = _page_number_in(number).sub("#", text, count=1)
+    return (*pos, "".join(text.split())), (*pos, "".join(shape.split()))
 
 
 def is_page_number(text: str, pages: int) -> bool:
@@ -238,13 +261,22 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
     pages = [(page, _page_items(page)) for page in content.pages]
 
     # 複数のページで同じ位置に出る文字列は、ヘッダー・フッターとして1回だけ出す
-    seen_on = Counter(
-        key
+    keys = [
+        {_margin_keys(i, number) for i in items if _in_margin(i, page)}
         for number, (page, items) in enumerate(pages, start=1)
-        for key in {_margin_key(i, number) for i in items if _in_margin(i, page)}
-    )
+    ]
+    seen_exact = Counter(exact for page_keys in keys for exact, _ in page_keys)
+    seen_shape = Counter(shape for page_keys in keys for _, shape in page_keys)
+    # ページ番号だけがちがうものは、偶然の一致（「Room 3」「Room 4」）を避けるため、
+    # 3ページ以上かつ半分以上のページに出るときだけ共通とみなす
+    shape_needed = max(3, math.ceil(len(pages) / 2))
+
+    def is_common(item: _Item, number: int) -> bool:
+        exact, shape = _margin_keys(item, number)
+        return seen_exact[exact] > 1 or (exact != shape and seen_shape[shape] >= shape_needed)
+
     # 同じヘッダー・フッターは、最初に出たページの文字列で1回だけ出す
-    common: dict[tuple[int, int, str], str] = {}
+    common: dict[_MarginKey, str] = {}
     bodies: list[str] = []
     scanned: list[int] = []
     unreadable: list[int] = []
@@ -255,9 +287,8 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
             if _in_margin(item, page):
                 if is_page_number(item.text, len(pages)):
                     continue
-                key = _margin_key(item, number)
-                if len(pages) > 1 and seen_on[key] > 1:
-                    common.setdefault(key, item.text)
+                if len(pages) > 1 and is_common(item, number):
+                    common.setdefault(_margin_keys(item, number)[1], item.text)
                     continue
             body.append(item)
         mark = page_mark(number)

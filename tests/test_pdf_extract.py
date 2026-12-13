@@ -12,6 +12,7 @@ from kakuremino.formats.pdf import extract
 from kakuremino.formats.pdf.backend import Block, Line, Page, PdfContent, Table
 from kakuremino.mask.masker import mask_text
 from kakuremino.models import EntityType
+from kakuremino.normalize import find_word, normalize
 from kakuremino.review import review
 from kakuremino.verify.leak_check import find_leaks
 from tests.fixtures import make_fixtures as fx
@@ -193,8 +194,27 @@ def test_full_width_block_separates_column_groups() -> None:
 
 
 def test_table_cells_are_escaped() -> None:
-    table = Table((0, 0, 100, 100), [["a|b", None], ["改\n行", "x"]])
-    assert extract.table_markdown(table) == "| a\\|b |  |\n| --- | --- |\n| 改行 | x |"
+    table = Table((0, 0, 100, 100), [["ABC|01", None], ["改\n行", "x"]])
+    md = extract.table_markdown(table)
+    assert md == "| ABC｜01 |  |\n| --- | --- |\n| 改行 | x |"
+    # 全角にした「|」も、辞書の語として見つかる
+    assert list(find_word(normalize(md), "ABC|01"))
+
+
+@pytest.mark.parametrize(
+    ("cell", "joined"),
+    [
+        ("sato@exam\nple.com", "sato@example.com"),
+        ("03-1234-\n5678", "03-1234-5678"),
+        ("https://example.com/\npath", "https://example.com/path"),
+        ("0312\n345678", "0312345678"),
+        ("Tokyo\nOffice", "Tokyo Office"),
+        ("東京\nOffice", "東京 Office"),
+        ("株式会社テ\nスト", "株式会社テスト"),
+    ],
+)
+def test_wrapped_cell_lines_are_joined(cell: str, joined: str) -> None:
+    assert extract.table_markdown(Table((0, 0, 1, 1), [[cell]])) == f"| {joined} |\n| --- |"
 
 
 @pytest.mark.parametrize("text", ["3", "- 3 -", "3 / 10", "p.3", "Page 3", "3ページ", "３"])
@@ -257,16 +277,29 @@ def test_margin_lines_differing_in_numbers_stay_on_their_pages() -> None:
         return page_of(
             Block([line("本文", 60, 300, 200, 312)]),
             Block([line(total, 60, 760, 200, 772)]),
-            Block([line(f"社外秘 {number}/2", 400, 780, 540, 792)]),
+            Block([line(f"社外秘 {number}/3", 400, 780, 540, 792)]),
+        )
+
+    totals = ["合計 150,000円", "合計 98,000円", "合計 7,000円"]
+    pages = [page(total, n) for n, total in enumerate(totals, start=1)]
+    body = extract.to_document(PdfContent(pages), PdfConfig()).body
+    assert in_order(body, "<!-- page 1 -->", totals[0], "<!-- page 2 -->", totals[1], totals[2])
+    # ページ番号だけがちがうフッターは、共通のものとして1回だけ出す
+    assert body.count("社外秘") == 1
+    assert in_order(body, extract.COMMON_HEADING, "社外秘 1/3", "<!-- page 1 -->")
+
+
+def test_page_number_like_difference_on_two_pages_is_kept() -> None:
+    def page(text: str) -> Page:
+        return page_of(
+            Block([line("本文", 60, 300, 200, 312)]), Block([line(text, 60, 760, 200, 772)])
         )
 
     body = extract.to_document(
-        PdfContent([page("合計 150,000円", 1), page("合計 98,000円", 2)]), PdfConfig()
+        PdfContent([page("本文"), page("本文"), page("担当 Room 3"), page("担当 Room 4")]),
+        PdfConfig(),
     ).body
-    assert in_order(body, "<!-- page 1 -->", "合計 150,000円", "<!-- page 2 -->", "合計 98,000円")
-    # ページ番号だけがちがうフッターは、共通のものとして1回だけ出す
-    assert body.count("社外秘") == 1
-    assert in_order(body, extract.COMMON_HEADING, "社外秘 1/2", "<!-- page 1 -->")
+    assert in_order(body, "<!-- page 3 -->", "担当 Room 3", "<!-- page 4 -->", "担当 Room 4")
 
 
 def test_numbers_in_margin_larger_than_page_count_are_kept() -> None:
