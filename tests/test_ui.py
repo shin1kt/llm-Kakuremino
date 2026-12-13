@@ -133,6 +133,7 @@ def test_pdf_upload_shows_notices_and_extras(at: AppTest) -> None:
     assert not at.exception
     assert "作成者: 鈴木一郎" in (at.text_area(key="input_text").value or "")
     assert any("添付ファイル" in w.value for w in at.warning)
+    assert any("人の目でもよく確かめてください" in w.value for w in at.warning)
     click(at, "かくす言葉をさがす")
     assert any("添付ファイル" in w.value for w in at.warning)
     assert any("本文以外の情報" in m.value for m in at.markdown)

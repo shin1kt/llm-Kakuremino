@@ -153,6 +153,7 @@ def test_mask_pdf(work: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert "添付ファイルが1件" in result.output
+    assert "人の目でもよく確かめてください" in result.output.replace("\n", "")
     out = (work / "out.md").read_text(encoding="utf-8")
     assert "<!-- page 1 -->" in out
     assert "作成者: [PERSON_001]" in out

@@ -92,7 +92,7 @@ def test_extras_are_extracted() -> None:
     extras = "\n".join(doc.extras)
     for name in ("鈴木一郎", "高橋次郎", "伊藤三郎", "渡辺四郎", "中村五郎"):
         assert name in extras
-    assert "添付ファイルが1件" in doc.notices[0]
+    assert "添付ファイルが1件" in doc.notices[-1]
     assert doc.extras_start is not None
     assert doc.text[doc.extras_start :].startswith(EXTRAS_HEADING)
 
@@ -114,14 +114,15 @@ def test_person_in_metadata_is_detected_and_masked() -> None:
 def test_scanned_page_needs_ocr() -> None:
     doc = read(fx.scanned())
     assert "1ページ目は文字のあるページです。" in doc.body
-    assert len(doc.notices) == 1
-    assert doc.notices[0].startswith("2ページはスキャンした画像のようです。OCRが必要です。")
+    assert doc.notices[0] == extract.PDF_CAUTION
+    assert len(doc.notices) == 2
+    assert doc.notices[1].startswith("2ページはスキャンした画像のようです。OCRが必要です。")
     assert "<!-- page 2: スキャンした画像" in doc.body
 
 
 def test_scan_threshold_is_configurable() -> None:
     doc = read_document("x.pdf", fx.scanned(), PdfConfig(scan_text_threshold=0))
-    assert doc.notices == []
+    assert doc.notices == [extract.PDF_CAUTION]
 
 
 # --- 読めない PDF
@@ -325,12 +326,14 @@ def test_page_without_readable_text_is_reported() -> None:
     text = Page(width=600, height=800, blocks=[Block([line("あ" * 30, 60, 300, 400, 312)])])
     doc = extract.to_document(PdfContent([text, outlined, blank]), PdfConfig())
     assert doc.notices == [
+        extract.PDF_CAUTION,
         "2ページは、文字をほとんど読み取れませんでした。文字が図形や画像になっている"
-        "おそれがあります。元の資料と見くらべて、抜けている文字がないか確かめてください。"
+        "おそれがあります。元の資料と見くらべて、抜けている文字がないか確かめてください。",
     ]
     empty = extract.to_document(PdfContent([blank]), PdfConfig())
     assert empty.notices == [
-        "PDFから文字を読み取れませんでした。元の資料と見くらべて確かめてください。"
+        extract.PDF_CAUTION,
+        "PDFから文字を読み取れませんでした。元の資料と見くらべて確かめてください。",
     ]
 
 

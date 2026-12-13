@@ -28,6 +28,14 @@ from kakuremino.formats.pdf.backend import (
 from kakuremino.normalize import nfkc
 
 # ページの上下このくらいの範囲を、ヘッダー・フッターの候補にする
+# PDF を読みこんだときにいつも出す注意。スキャンしたページの見分けや、行の切れ目での
+# 語のつなぎ方は経験則なので、読み取りに抜けやまちがいが残ることがある
+PDF_CAUTION = (
+    "PDFからの文字の読み取りは完全ではありません。とくにスキャンしたPDFは、正しく読み取れ"
+    "なかったり、読み取れていないことに気づけなかったりすることがあります。また、行の"
+    "切れ目で語がつながったり分かれたりして、かくす言葉を見落とすおそれがあります。"
+    "元の資料と見くらべて、人の目でもよく確かめてください。"
+)
 MARGIN_RATIO = 0.12
 # 文字がほとんどないページで、図形がこれ以上あれば、文字がアウトラインになっているとみなす
 OUTLINE_DRAWINGS = 20
@@ -348,7 +356,7 @@ def to_document(content: PdfContent, config: PdfConfig) -> ExtractedDoc:
         bodies.append("\n\n".join([mark, *(i.text for i in reading_order(page, body))]))
 
     parts = [COMMON_HEADING, *common.values()] if common else []
-    notices: list[str] = []
+    notices = [PDF_CAUTION]
     if scanned:
         listed = "、".join(map(str, scanned))
         notices.append(
