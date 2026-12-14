@@ -2,11 +2,12 @@
 
 import base64
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
+from kakuremino import log
 from kakuremino.files import write_private
 from kakuremino.models import MappingEntry, Session
 from kakuremino.store.crypto import decrypt, encrypt
@@ -101,10 +102,58 @@ class SessionStore:
                     infos.append(info)
             except SessionError:
                 continue
-        return sorted(infos, key=lambda i: i.created_at, reverse=True)
+        return sorted(infos, key=lambda i: _aware(i.created_at), reverse=True)
 
     def delete(self, session_id: str) -> None:
         try:
             self._path(session_id).unlink()
         except FileNotFoundError:
             raise SessionError("対応表が見つかりません") from None
+
+    def purge(
+        self, days: int, now: datetime | None = None, keep: frozenset[str] = frozenset()
+    ) -> int:
+        """作ってから days 日より古い対応表を消す。消した数を返す。days が0なら消さない。
+
+        日時は暗号化されていない情報（created_at）で判断する。読めないファイルは消さない。
+        keep の対応表（いまから使うもの）は、古くても消さない。"""
+        if days <= 0:
+            return 0
+        now = now or datetime.now().astimezone()
+        removed = 0
+        keep = frozenset(str(uuid.UUID(k)) for k in keep if _is_uuid(k))
+        for info in self.list():
+            if info.session_id in keep or expires_at(info, days) > now:
+                continue
+            try:
+                self._path(info.session_id).unlink()
+            except OSError:  # 消せないファイルは飛ばして、ほかを消す
+                continue
+            removed += 1
+        if removed:
+            log.event("sessions_purged", count=removed)
+        return removed
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _aware(value: datetime) -> datetime:
+    """時差のない日時は、このPCの時差とみなす（並べたり比べたりするときだけ）。
+
+    SessionInfo の値そのものは書きかえない。暗号の検証（AAD）に、保存したときのまま使うため。"""
+    return value if value.tzinfo is not None else value.astimezone()
+
+
+def expires_at(info: SessionInfo, days: int) -> datetime:
+    """自動で消える日時。遠い先で日時の範囲をこえるときは、いちばん遠い日時にする。"""
+    created = _aware(info.created_at)
+    try:
+        return created + timedelta(days=days)
+    except OverflowError:
+        return datetime.max.replace(tzinfo=created.tzinfo)

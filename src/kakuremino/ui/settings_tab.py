@@ -1,6 +1,8 @@
 """辞書・設定タブとセッションタブ。"""
 
+import math
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
@@ -16,7 +18,7 @@ from kakuremino.detect.dictionary import (
 from kakuremino.files import DecodeError
 from kakuremino.models import TYPE_LABELS, EntityType
 from kakuremino.ollama_client import OLLAMA_ERRORS, RemoteHostError, list_models
-from kakuremino.store.session import SessionError
+from kakuremino.store.session import SessionError, expires_at
 from kakuremino.ui import components, state
 from kakuremino.ui.restore_tab import session_label
 
@@ -207,13 +209,40 @@ def _ollama(config: Config) -> None:
 def render_sessions(config: Config) -> None:
     st.markdown("#### しまってある対応表（セッション）")
     st.caption("このPCの中に暗号化して保存されています。消すと元にもどせなくなります。")
+    days = config.store.auto_delete_days
+    if days:
+        st.caption(
+            f"作ってから{days}日たった対応表は、画面を開いたときに自動で削除します"
+            "（設定ファイルの store.auto_delete_days で変えられます）。"
+        )
+    else:
+        st.caption(
+            "自動では削除しません。古い対応表を自動で消すには、"
+            "設定ファイルの store.auto_delete_days に日数を入れてください。"
+        )
+    purged = st.session_state.get("purged", 0)
+    if purged > 0:
+        st.info(f"{days}日より前の対応表を{purged}件、自動で削除しました。")
+    elif purged < 0:
+        st.warning("古い対応表を自動で削除できませんでした。")
     store = state.store(config)
-    infos = store.list()
+    try:
+        infos = store.list()
+    except OSError:
+        st.error(f"保存先のフォルダを読めません: {config.store.session_dir}")
+        return
     if not infos:
         st.caption("まだありません。")
+    now = datetime.now().astimezone()
     for info in infos:
         left, right = st.columns([5, 1], vertical_alignment="center")
-        left.text(session_label(info))
+        label = session_label(info)
+        if days:
+            # 残りの日数は切り上げる（残り19日と1時間なら「あと20日」）
+            seconds = (expires_at(info, days) - now).total_seconds()
+            left_days = max(0, math.ceil(seconds / 86400))
+            label += f" · あと{left_days}日で自動削除"
+        left.text(label)
         with right.popover("削除"):
             st.write("この対応表では元に戻せなくなります。")
             if st.button("削除する", type="primary", key=f"delete_{info.session_id}"):

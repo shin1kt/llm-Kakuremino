@@ -31,4 +31,4 @@ min_font_size = 4
 
 [store]
 session_dir = "~/.kakuremino/sessions"
-auto_delete_days = 0     # 0 = 自動削除しない
+auto_delete_days = 0     # 0 = 自動削除しない（最大36500）

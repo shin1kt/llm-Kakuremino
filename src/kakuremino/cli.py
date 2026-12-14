@@ -114,6 +114,22 @@ def _write(path: Path, data: bytes) -> None:
         _fail(f"書き込めません: {path}（{e.strerror}）", 2)
 
 
+def _store(cfg: Config, keep: str | None = None) -> SessionStore:
+    """対応表の保存先。設定の日数より古い対応表は、ここで消す（keep の対応表は消さない）。
+
+    消せなくても、マスク・復元は止めない。"""
+    store = SessionStore(cfg.store.session_dir)
+    try:
+        removed = store.purge(cfg.store.auto_delete_days, keep=frozenset([keep] if keep else []))
+    except Exception:
+        typer.secho("注意: 古い対応表を消せませんでした", fg=typer.colors.YELLOW, err=True)
+    else:
+        if removed:
+            days = cfg.store.auto_delete_days
+            typer.echo(f"{days}日より前の対応表を{removed}件、自動で削除しました", err=True)
+    return store
+
+
 def _password(env: str | None, confirm: bool) -> str:
     if env:
         value = os.environ.get(env, "")
@@ -126,6 +142,25 @@ def _password(env: str | None, confirm: bool) -> str:
 @app.callback()
 def main() -> None:
     pass
+
+
+def run() -> None:
+    """コマンドの入り口。思わぬエラーでは、原文を含みうる詳しい内容を出さずに止まる。
+
+    環境変数 KAKUREMINO_DEBUG=1 のときは、詳しい内容（トレースバック）を出す。"""
+    try:
+        app()
+    except Exception as e:
+        if os.environ.get("KAKUREMINO_DEBUG") == "1":
+            raise
+        typer.secho(
+            f"思わぬエラーで止まりました（{type(e).__name__}）。"
+            "もう一度ためしても直らないときは、KAKUREMINO_DEBUG=1 を付けて実行すると、"
+            "詳しい内容が出ます（原文を含むことがあるので、人に見せるときは注意してください）。",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise SystemExit(1) from None
 
 
 @app.command()
@@ -292,7 +327,7 @@ def mask(
 
     # 対応表がないと元に戻せないので、先に保存する
     session = workflow.make_session(masked, cfg, [input_file.name])
-    store = SessionStore(cfg.store.session_dir)
+    store = _store(cfg)
     try:
         store.save(session, password)
     except (OSError, SessionError):
@@ -328,7 +363,7 @@ def restore(
     text = "" if office_file else _read_text(input_file)
     password = _password(session_pass_env, confirm=False)
     try:
-        loaded = SessionStore(cfg.store.session_dir).load(session, password)
+        loaded = _store(cfg, keep=session).load(session, password)
     except (SessionError, WrongPasswordError) as e:
         _fail(str(e))
     factor: Decimal | None = workflow.scale_factor(loaded)
@@ -358,7 +393,7 @@ def restore(
 @sessions_app.command("list")
 def sessions_list(config: ConfigOption = None) -> None:
     """対応表の一覧を表示する。"""
-    for info in SessionStore(_load_config(config).store.session_dir).list():
+    for info in _store(_load_config(config)).list():
         when = info.created_at.strftime("%Y-%m-%d %H:%M")
         typer.echo(f"{info.session_id}  {when}  {info.count}件  {info.memo}")
 
