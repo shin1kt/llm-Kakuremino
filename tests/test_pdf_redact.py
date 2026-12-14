@@ -40,19 +40,20 @@ def _plain(data: bytes) -> str:
 
 
 class FakeOcr:
-    """スキャンのテスト用。fx.SCAN_LINES を、正しい文字の位置で返す。"""
+    """スキャンのテスト用。fx.SCAN_LINES（または lines）を、1文字ずつ全角の幅の位置で返す。"""
 
     name = "fake"
     locates = True
 
-    def __init__(self) -> None:
+    def __init__(self, lines: list[str] | None = None) -> None:
         self.calls = 0
+        self.lines = fx.SCAN_LINES if lines is None else lines
 
     def read(self, png: bytes) -> list[OcrLine]:
         self.calls += 1
         lines = []
         size = fx.SCAN_SIZE * PX
-        for i, text in enumerate(fx.SCAN_LINES):
+        for i, text in enumerate(self.lines):
             x0 = fx.SCAN_ORIGIN[0] * PX
             base = (fx.SCAN_ORIGIN[1] + i * fx.SCAN_STEP) * PX
             boxes: list[tuple[float, float, float, float] | None] = [
@@ -456,3 +457,51 @@ def test_searchable_scans_get_their_own_notice() -> None:
     masked = redact.mask_bytes(bytes(doc.tobytes()), MAPPINGS, PdfConfig(), None)
     assert any("文字の層を重ねたPDF" in n for n in masked.notices)
     assert not any("画像の中の文字" in n for n in masked.notices)
+
+
+# --- OCR の金額の読みまちがい（#14）
+
+# 画像の文字と、OCR がまちがえて読んだ文字
+AMOUNT_IMAGE = ["御見積金額9,999,000円", "単価2,990円です"]
+AMOUNT_OCR = ["御見積金額9.999.000円", "単価2,.990円です"]
+
+
+def test_misread_amounts_on_scanned_pages_are_detected_and_painted() -> None:
+    from kakuremino.detect import detect_all
+    from kakuremino.mask.masker import mask_text
+
+    data = fx.scanned_text(AMOUNT_IMAGE)
+    choice = OcrChoice(FakeOcr(AMOUNT_OCR))
+    config = Config()
+    doc = read_document("s.pdf", data, config.pdf, choice)
+    spans = detect_all(doc.text, config, use_llm=False).spans
+    amounts = {s.text for s in spans if s.type is T.AMOUNT}
+    # 金額の一部（「000円」「990円」）だけでなく、全体を検出する
+    assert amounts == {"9.999.000円", "2,.990円"}
+    masked_text = mask_text(doc.text, spans, config.mask)
+    assert "9.999" not in masked_text.text and "2," not in masked_text.text
+    masked = redact.mask_bytes(data, masked_text.mappings, config.pdf, choice, doc.text)
+    with pymupdf.open(stream=masked.data, filetype="pdf") as out:
+        page = out[1]
+        assert "[AMOUNT_001]" in page.get_text() and "[AMOUNT_002]" in page.get_text()
+        gray = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.Pixmap(out, page.get_images()[0][0]))
+
+    def ink(x0: float, y0: float, x1: float, y1: float) -> int:
+        return sum(
+            1
+            for y in range(int(y0 * PX), int(y1 * PX))
+            for x in range(int(x0 * PX), int(x1 * PX))
+            if gray.samples[y * gray.width + x] < 128
+        )
+
+    size = fx.SCAN_SIZE
+    for i, (line, label) in enumerate(zip(AMOUNT_IMAGE, [5, 2], strict=True)):
+        base = fx.SCAN_ORIGIN[1] + i * fx.SCAN_STEP
+        start = fx.SCAN_ORIGIN[0] + pymupdf.get_text_length(
+            line[:label], fontname=fx.FONT, fontsize=size
+        )
+        amount = line[label:].removesuffix("です")
+        end = start + pymupdf.get_text_length(amount, fontname=fx.FONT, fontsize=size)
+        # 金額の場所は、先頭の数字までまるごと白く、前の語（「御見積」「単」）は残る
+        assert ink(start, base - size, end, base + 2) == 0
+        assert ink(fx.SCAN_ORIGIN[0], base - size, start - size, base + 2) > 50

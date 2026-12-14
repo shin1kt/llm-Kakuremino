@@ -149,6 +149,14 @@ CASES: dict[T, tuple[list[str], list[str]]] = {
             "100 USD",
             "€20",
             "千五百円",
+            # OCR が区切りを読みまちがえた金額（#14）
+            "9.999.000円",
+            "9,999.000円",
+            "9.999,000円",
+            "2,.990円",
+            "8,.970,000円",
+            "9,999, 000円",
+            "¥9.999.000",
         ],
         [
             "100",
@@ -241,6 +249,12 @@ def test_negative(t: T, text: str) -> None:
         (T.URL, "（https://example.com/a）。", "https://example.com/a"),
         (T.URL, "see https://example.com/a.", "https://example.com/a"),
         (T.EMAIL, "連絡先はa@example.comです", "a@example.com"),
+        # OCR の表の行。数量と単価は別のまま、金額の先頭の数字まで1つにする（#14）
+        (T.AMOUNT, "LUNA 3.000 2,.990円", "2,.990円"),
+        (T.AMOUNT, "配送料 1 120,000円", "120,000円"),
+        (T.AMOUNT, "合計9.999.000円(税込)", "9.999.000円"),
+        (T.AMOUNT, "12.500円", "12.500円"),
+        (T.AMOUNT, "1,234.56円", "1,234.56円"),
     ],
 )
 def test_context(t: T, text: str, expected: str) -> None:
