@@ -11,6 +11,7 @@
 import re
 from dataclasses import dataclass, field
 
+from kakuremino.detect import find_everywhere
 from kakuremino.formats.base import ExtractedDoc
 from kakuremino.models import MappingEntry, Span
 
@@ -92,6 +93,20 @@ def unlocked(spans: list[Span], locked: list[tuple[int, int]]) -> list[Span]:
                     next_pieces.append(cut)
         pieces = next_pieces
     return pieces
+
+
+def spread(text: str, spans: list[Span], locked: list[tuple[int, int]]) -> list[Span]:
+    """unlocked のうえ、縮めた語を文章全体でさがしなおして加える。
+
+    「ファイル1：山田商店」を「山田商店」に縮めても、もとの語は見出しにしかないので、
+    本文の「山田商店」は見つかっていない。縮めた語として、本文でもマスクするため。"""
+    kept = unlocked(spans, locked)
+    cut = {s.text: (s.type, s.source) for s in kept if s not in spans}
+    if not cut:
+        return kept
+    seen = {(s.start, s.end) for s in kept}
+    found = unlocked(find_everywhere(text, cut), locked)
+    return kept + [s for s in found if (s.start, s.end) not in seen]
 
 
 def _cut(span: Span, start: int, end: int) -> Span | None:

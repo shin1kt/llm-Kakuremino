@@ -298,3 +298,36 @@ def test_ui_edited_bundle_keeps_extras_in_the_body(at: AppTest) -> None:  # noqa
     assert ms.extras_start is None
     assert not any("本文以外の情報" in m.value for m in at.markdown)
     assert ms.file_skipped and ms.files == []
+
+
+# --- 3周目のレビューの指摘
+
+
+def test_cut_words_are_found_in_the_body() -> None:
+    text = "## ファイル1：山田商店.md\n\n山田商店へ連絡\n\n## ファイル2：b.md\n\n山田商店"
+    locked = bundle.locked_ranges(text)
+    llm = Span(start=3, end=13, text="ファイル1：山田商店", type=EntityType.ORG, source=Source.LLM)
+    spans = bundle.spread(text, [llm], locked)
+    starts = [i for i in range(len(text)) if text.startswith("山田商店", i)]
+    assert sorted(s.start for s in spans) == starts and len(starts) == 3
+    assert all(s.text == "山田商店" and text[s.start : s.end] == s.text for s in spans)
+
+
+def test_ui_manual_add_across_a_heading_keeps_body_words(at: AppTest) -> None:  # noqa: F811
+    at.file_uploader[0].set_value(
+        [
+            ("山田商店.md", "山田商店へ連絡".encode(), "text/markdown"),
+            ("b.md", "本文".encode(), "text/markdown"),
+        ]
+    ).run()
+    click(at, "かくす言葉をさがす")
+    ms = at.session_state.mask_state
+    ms.spans = [s for s in ms.spans if s.text != "山田商店"]  # 辞書で見つからなかったことにする
+    at.session_state["add_type"] = EntityType.ORG
+    at.session_state["add_word"] = "ファイル1：山田商店"
+    at.run()
+    next(b for b in at.button if b.label == "追加する").click().run()
+    texts = [s.text for s in at.session_state.mask_state.spans if s.source is Source.MANUAL]
+    assert texts.count("山田商店") == 2  # 見出しと本文の両方
+    click(at, "ミノをかぶせる")
+    assert "山田商店" not in at.session_state.mask_state.result.text

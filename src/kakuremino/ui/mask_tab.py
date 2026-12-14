@@ -206,7 +206,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
         text=text,
         file_name=file_name,
         sources=[p.name for p in loaded.parts] if loaded else [],
-        spans=bundle.unlocked(detection.spans, locked) + manual,
+        spans=bundle.spread(text, detection.spans, locked) + manual,
         disabled=old.disabled if same else set(),
         warnings=detection.warnings,
         notices=doc.notices if doc else [],
@@ -232,8 +232,10 @@ def _add(word: str) -> None:
     if word_pattern(word) is None:
         st.session_state.add_error = "文字を1つ以上入れてください。"
         return
-    found = bundle.unlocked(
-        find_everywhere(ms.text, {word: (st.session_state.add_type, Source.MANUAL)}), ms.locked
+    found = bundle.spread(
+        ms.text,
+        find_everywhere(ms.text, {word: (st.session_state.add_type, Source.MANUAL)}),
+        ms.locked,
     )
     if not found:
         st.session_state.add_error = "その言葉は本文に見つかりません。"

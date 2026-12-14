@@ -16,7 +16,7 @@ from kakuremino.bundle import (
     combine,
     download_name,
     masked_name,
-    unlocked,
+    spread,
     without_headings,
 )
 from kakuremino.config import Config, ConfigError, MaskConfig, load_config
@@ -314,7 +314,7 @@ def mask(
     if detection.warnings and yes:
         _fail("検出が不完全なため中止しました。--yes を外すか、--no-llm を付けてください")
 
-    spans = maskable(unlocked(detection.spans, combined.locked), cfg.mask)
+    spans = maskable(spread(text, detection.spans, combined.locked), cfg.mask)
     result = review(text, spans, set())
     for c in result.candidates:
         typer.echo(
