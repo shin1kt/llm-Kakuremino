@@ -648,8 +648,9 @@ def test_background_image_with_visible_text_stays_a_text_page() -> None:
     masked = redact.mask_bytes(bytes(doc.tobytes()), MAPPINGS, PdfConfig(), None)
     plain = _plain(masked.data)
     assert "の件です。" in plain and "[PERSON_001]" in plain and fx.REDACT_NAME not in plain
-    assert not any("文字の層" in n for n in masked.notices)
-    assert any("画像の中の文字" in n for n in masked.notices)
+    # 画像がページの大半をおおうので、画像の文字を確かめるよう知らせる
+    assert any("画像がページの大半" in n for n in masked.notices)
+    assert not any("文字の層とOCR" in n or "画像の中の文字" in n for n in masked.notices)
 
 
 def _hidden(data: bytes) -> tuple[int, list[int]]:
@@ -672,3 +673,53 @@ def test_hidden_text_is_counted() -> None:
     pix.clear_with(230)
     page.insert_image(page.rect, pixmap=pix, keep_proportion=False)
     assert _hidden(bytes(doc.tobytes())) == (27, [0])
+
+
+# --- #11 の2周目のレビューの指摘
+
+
+def test_text_under_a_transparent_image_is_not_hidden() -> None:
+    text = f"{fx.REDACT_NAME}の件です。" * 3
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), text, fontname=fx.FONT)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), True)  # すかし
+    pix.clear_with(120)
+    page.insert_image(page.rect, pixmap=pix, keep_proportion=False)
+    assert _hidden(bytes(doc.tobytes())) == (0, [])
+    masked = redact.mask_bytes(bytes(doc.tobytes()), MAPPINGS, PdfConfig(), None)
+    assert "[PERSON_001]" in _plain(masked.data)
+    # ほとんど透明な文字は、見えない文字とみなす
+    assert _hidden(bytes(_image_page(text, fill_opacity=0.01).tobytes())) == (27, [0])
+
+
+def test_hidden_chars_errors_do_not_stop_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(self: pymupdf.Page) -> list[object]:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(pymupdf.Page, "get_texttrace", broken)
+    assert _hidden(bytes(_image_page("文字", render_mode=3).tobytes())) == (0, [])
+
+
+def test_leak_check_keeps_page_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 文字の層を重ねたページ（1・3ページ）の写しは、元のページの順番のまま調べる
+    data = _searchable()
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    middle = doc.new_page(width=fx.A4[0], height=fx.A4[1])
+    middle.insert_text((72, 100), "あいだのページです。", fontname=fx.FONT)
+    doc.insert_pdf(pymupdf.open(stream=data, filetype="pdf"))
+    seen: list[str] = []
+    real = extract.extract_bytes
+
+    def spy(data: bytes, config: PdfConfig) -> object:
+        doc = real(data, config)
+        seen.append(doc.text)
+        return doc
+
+    monkeypatch.setattr(extract, "extract_bytes", spy)
+    choice, _ = _fake()
+    redact.mask_bytes(bytes(doc.tobytes()), MAPPINGS, PdfConfig(), choice)
+    assert len(seen) == 1
+    first, middle_at, last = (seen[0].find(w) for w in ("<!-- page 1", "あいだの", "<!-- page 3"))
+    assert -1 < first < middle_at < last
+    assert "[PERSON_001]" in seen[0] and fx.REDACT_NAME not in seen[0]

@@ -11,6 +11,7 @@ import dataclasses
 import io
 import threading
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -119,25 +120,40 @@ def _image_ratio(page: pymupdf.Page, frame: _Frame) -> float:
     return min(1.0, sum(areas) / total)
 
 
+# これより透明な文字は、見えない文字とみなす
+HIDDEN_OPACITY = 0.05
+
+
+def _box_key(box: Sequence[float]) -> tuple[float, ...]:
+    return tuple(round(v, 1) for v in box)
+
+
 def _hidden_chars(page: pymupdf.Page) -> int:
-    """見えない文字（描かない・透明・あとから描いた画像の下にある）の数。空白は数えない。"""
-    # get_bboxlog の順番は、get_texttrace の seqno と同じ（描いた順）
-    images = [
-        (i, pymupdf.Rect(box))
-        for i, (kind, box) in enumerate(page.get_bboxlog())
-        if kind == "fill-image"
-    ]
-    count = 0
-    for span in page.get_texttrace():
-        x0, y0, x1, y1 = span["bbox"]
-        center = pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2)
-        if (
-            span["type"] == 3
-            or span["opacity"] == 0
-            or any(i > span["seqno"] and center in rect for i, rect in images)
-        ):
-            count += sum(1 for c in span["chars"] if c[0] > 0 and not chr(c[0]).isspace())
-    return count
+    """見えない文字（描かない・透明・あとから描いた不透明な画像の下にある）の数。
+
+    空白は数えない。数えられないときは0（スキャンに文字の層を重ねたページの判定にだけ使う）。"""
+    try:
+        # 透明な部分のある画像（すかしなど）の下の文字は、見えているので数えない
+        opaque = {_box_key(i["bbox"]) for i in page.get_image_info() if not i["has-mask"]}
+        # get_bboxlog の順番は、get_texttrace の seqno と同じ（描いた順）
+        images = [
+            (i, pymupdf.Rect(box))
+            for i, (kind, box) in enumerate(page.get_bboxlog())
+            if kind == "fill-image" and _box_key(box) in opaque
+        ]
+        count = 0
+        for span in page.get_texttrace():
+            x0, y0, x1, y1 = span["bbox"]
+            center = pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2)
+            if (
+                span["type"] == 3
+                or span["opacity"] < HIDDEN_OPACITY
+                or any(i > span["seqno"] and center in rect for i, rect in images)
+            ):
+                count += sum(1 for c in span["chars"] if c[0] > 0 and not chr(c[0]).isspace())
+        return count
+    except Exception:
+        return 0
 
 
 def _blocks(raw_blocks: list[list[dict[str, Any]]], frame: _Frame) -> list[Block]:
