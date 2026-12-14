@@ -47,6 +47,9 @@ class Page:
     image_ratio: float = 0.0
     # 図形（線や塗り）の数。文字がアウトラインになったページの判定に使う
     drawings: int = 0
+    # 見えない文字（描かない・透明・あとから描いた画像の下にある）の数。空白は数えない。
+    # スキャンに文字の層を重ねたページの判定に使う
+    hidden_chars: int = 0
     # OCR で読み取った文字か
     ocr: bool = False
 
@@ -81,5 +84,7 @@ class PdfBackend(Protocol):
 
 class PageRenderer(Protocol):
     def render(self, data: bytes, index: int, dpi: int) -> bytes:
-        """ページを見た目の向きで PNG にする。原点は表示範囲（CropBox）の左上。"""
+        """ページを見た目の向きで PNG にする。原点は表示範囲（CropBox）の左上。
+
+        注釈・フォームは描かない。"""
         ...

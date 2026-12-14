@@ -62,6 +62,8 @@ def sanitize(doc: pymupdf.Document) -> None:
             page.delete_link(link)
     for name in doc.embfile_names():
         doc.embfile_del(name)
+    # 画像だけに作りなおしたページのフォームは、ページから消えても文書のフォームの一覧に残る
+    doc.xref_set_key(doc.pdf_catalog(), "AcroForm", "null")
     _strip_structure(doc)
     doc.scrub(
         attached_files=True,
