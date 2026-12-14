@@ -1,8 +1,12 @@
 """マスクタブ。"""
 
+import io
+import zipfile
+from pathlib import Path
+
 import streamlit as st
 
-from kakuremino import workflow
+from kakuremino import bundle, workflow
 from kakuremino.config import Config
 from kakuremino.detect import detect_all, find_everywhere
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
@@ -10,8 +14,8 @@ from kakuremino.files import DecodeError
 from kakuremino.formats import SUFFIXES, can_mask_file, mask_file, read_document
 from kakuremino.formats.base import EXTRAS_HEADING, ExtractedDoc, FormatError
 from kakuremino.formats.pdf.ocr import choose as choose_ocr
-from kakuremino.mask.masker import instruction, mask_text, maskable
-from kakuremino.models import SOURCE_LABELS, TYPE_LABELS, EntityType, MappingEntry, Source
+from kakuremino.mask.masker import MaskResult, instruction, mask_text, maskable
+from kakuremino.models import SOURCE_LABELS, TYPE_LABELS, EntityType, Source
 from kakuremino.normalize import word_key, word_pattern
 from kakuremino.review import Review, review
 from kakuremino.store.session import SessionError
@@ -53,27 +57,39 @@ def _settings_panel(config: Config) -> None:
 
 
 def _load_upload(config: Config) -> None:
-    upload = st.session_state.upload
+    """読みこんだファイル（いくつでも）を、1つの文章にまとめる。読めないファイルは飛ばす。"""
+    uploads = st.session_state.upload or []
     st.session_state.input_doc = None
-    st.session_state.input_bytes = None
-    if upload is None:
+    st.session_state.input_bundle = None
+    if not uploads:
         return
-    pdf = upload.name.lower().endswith(".pdf")
-    try:
-        with st.spinner(
-            "読み取っています…（スキャンしたページは OCR します）" if pdf else "読み取っています…"
-        ):
-            doc = read_document(
-                upload.name, upload.getvalue(), config.pdf, choose_ocr(config) if pdf else None
+    parts, errors = [], []
+    pdf = any(u.name.lower().endswith(".pdf") for u in uploads)
+    with st.spinner(
+        "読み取っています…（スキャンしたページは OCR します）" if pdf else "読み取っています…"
+    ):
+        for upload in uploads:
+            is_pdf = upload.name.lower().endswith(".pdf")
+            data = upload.getvalue()
+            try:
+                doc = read_document(
+                    upload.name, data, config.pdf, choose_ocr(config) if is_pdf else None
+                )
+            except FormatError as e:
+                errors.append(f"{upload.name}：{e}" if len(uploads) > 1 else str(e))
+                continue
+            parts.append(
+                bundle.Part(upload.name, doc, data if can_mask_file(upload.name) else None)
             )
-    except FormatError as e:
-        st.session_state.upload_error = str(e)
+    if errors:
+        st.session_state.upload_error = "\n\n".join(errors)
+    if not parts:
         return
-    st.session_state.input_text = doc.text
-    st.session_state.input_file = upload.name
-    st.session_state.input_doc = doc
-    if can_mask_file(upload.name):
-        st.session_state.input_bytes = upload.getvalue()
+    combined = bundle.combine(parts)
+    st.session_state.input_text = combined.text
+    st.session_state.input_file = combined.label
+    st.session_state.input_doc = ExtractedDoc(combined.text, notices=combined.notices)
+    st.session_state.input_bundle = combined
 
 
 def _loaded_doc(text: str) -> ExtractedDoc | None:
@@ -90,16 +106,25 @@ def _loaded_doc(text: str) -> ExtractedDoc | None:
     return doc if lines and len(lines & now) * 2 >= len(lines) else None
 
 
-def _source_file(text: str) -> bytes | None:
-    """読みこんだファイル（PDF・Office）。読んだあとで文章を書きかえていたら None。
+def _loaded_bundle() -> bundle.Bundle | None:
+    value = st.session_state.get("input_bundle")
+    return value if isinstance(value, bundle.Bundle) else None
+
+
+def _has_files(loaded: bundle.Bundle | None) -> bool:
+    return loaded is not None and any(p.data is not None for p in loaded.parts)
+
+
+def _source_bundle(text: str) -> bundle.Bundle | None:
+    """読みこんだファイル（PDF・Office を含むもの）。読んだあとで文章を書きかえていたら None。
 
     書きかえた文章で検出すると、消した段落などが検出されないまま、元のファイルに残るため。
     """
-    doc = st.session_state.get("input_doc")
-    data = st.session_state.get("input_bytes")
-    if not isinstance(doc, ExtractedDoc) or not isinstance(data, bytes):
+    loaded = _loaded_bundle()
+    if not _has_files(loaded):
         return None
-    return data if _same(doc.text, text) else None
+    assert loaded is not None
+    return loaded if _same(loaded.text, text) else None
 
 
 def _same(a: str, b: str) -> bool:
@@ -120,19 +145,26 @@ def _render_input(config: Config) -> None:
     with main, components.card("mask2"):
         st.markdown("#### どの資料にミノをかぶせますか？")
         st.file_uploader(
-            f"ファイルからよむ（{' / '.join(sorted(SUFFIXES))}）",
+            f"ファイルからよむ（{' / '.join(sorted(SUFFIXES))}。いくつでも）",
             type=[s.lstrip(".") for s in sorted(SUFFIXES)],
+            accept_multiple_files=True,
             key="upload",
             on_change=_load_upload,
             args=(config,),
         )
         if error := st.session_state.pop("upload_error", None):
             st.error(error)
+        loaded = _loaded_bundle()
+        if loaded is not None and len(loaded.parts) > 1:
+            st.caption(
+                f"{len(loaded.parts)}つのファイルを、ファイルごとに見出しを付けて1つにまとめました。"
+                "同じ語には、どのファイルでも同じトークンを付けます。"
+            )
         text = st.text_area("または、文章をはりつける", height=320, key="input_text")
         if doc := _loaded_doc(text):
             for notice in doc.notices:
                 st.warning(notice, icon="⚠️")
-            if st.session_state.get("input_bytes") and _source_file(text) is None:
+            if _has_files(_loaded_bundle()) and _source_bundle(text) is None:
                 st.caption(
                     "文章を書きかえたので、マスク済みファイルは作りません（テキストだけをマスクします）。"
                 )
@@ -159,18 +191,33 @@ def _detect(text: str, file_name: str, config: Config) -> None:
     same = old.text == text
     manual = [s for s in old.spans if same and s.source is Source.MANUAL]
     doc = _loaded_doc(text)
-    data = _source_file(text)
+    source = _source_bundle(text)
+    loaded = _loaded_bundle() if doc else None
+    single = loaded is None or len(loaded.parts) == 1
+    if single:
+        locked = []
+    elif loaded is not None and loaded.text == text:
+        locked = loaded.locked  # まとめたときの見出しの位置
+    else:
+        # 書きかえた文章では、見出しの形の行をさがす（マスク済みファイルは作らない）
+        locked = bundle.locked_ranges(text)
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,
         file_name=file_name,
-        spans=detection.spans + manual,
+        sources=[p.name for p in loaded.parts] if loaded else [],
+        spans=bundle.spread(text, detection.spans, locked) + manual,
         disabled=old.disabled if same else set(),
         warnings=detection.warnings,
         notices=doc.notices if doc else [],
-        extras_start=_extras_start(text),
-        file_data=data if can_mask_file(file_name) else None,
-        file_skipped=bool(st.session_state.get("input_bytes")) and data is None,
+        extras_start=_extras_start(text) if single else None,
+        files=[
+            state.FileJob(p.name, p.data, number, p.doc.text)
+            for number, p in enumerate(source.parts if source else [], start=1)
+            if p.data is not None
+        ],
+        file_skipped=_has_files(loaded) and source is None,
+        locked=locked,
     )
     st.rerun()
 
@@ -185,7 +232,11 @@ def _add(word: str) -> None:
     if word_pattern(word) is None:
         st.session_state.add_error = "文字を1つ以上入れてください。"
         return
-    found = find_everywhere(ms.text, {word: (st.session_state.add_type, Source.MANUAL)})
+    found = bundle.spread(
+        ms.text,
+        find_everywhere(ms.text, {word: (st.session_state.add_type, Source.MANUAL)}),
+        ms.locked,
+    )
     if not found:
         st.session_state.add_error = "その言葉は本文に見つかりません。"
         return
@@ -240,11 +291,10 @@ def _render_review(config: Config) -> None:
             "見落としがないか、最後にもう一度だけ見てね。ここでOFFにした語はクラウドに届きます。"
         )
         if st.button(f"ミノをかぶせる（{reviewed.enabled_count}種類）", type="primary"):
-            result = mask_text(ms.text, reviewed.spans, config.mask)
-            names = [ms.file_name] if ms.file_name else []
+            result = mask_text(ms.text, bundle.unlocked(reviewed.spans, ms.locked), config.mask)
             ms.result = result
-            _mask_file(ms, result.mappings, config)
-            ms.session = workflow.make_session(result, config, names)
+            _mask_files(ms, result, config)
+            ms.session = workflow.make_session(result, config, ms.sources)
             ms.saved = False
             state.sessions()[ms.session.session_id] = ms.session
             ms.stage = "result"
@@ -253,23 +303,29 @@ def _render_review(config: Config) -> None:
         _candidate_list(reviewed)
 
 
-def _mask_file(ms: state.MaskState, mappings: list[MappingEntry], config: Config) -> None:
-    ms.masked_file, ms.file_error = None, ""
-    if ms.file_data is None:
-        return
-    pdf = ms.file_name.lower().endswith(".pdf")
-    try:
-        with st.spinner("マスク済みファイルを作っています…"):
-            ms.masked_file = mask_file(
-                ms.file_name,
-                ms.file_data,
-                mappings,
-                config.pdf,
-                choose_ocr(config) if pdf else None,
-                ms.text,
-            )
-    except FormatError as e:
-        ms.file_error = str(e)
+def _mask_files(ms: state.MaskState, result: MaskResult, config: Config) -> None:
+    """ファイルごとに、同じ対応表でマスク済みファイルを作る。"""
+    for job in ms.files:
+        job.masked, job.error = None, ""
+        suffix = Path(job.name).suffix.lower()
+        if len(ms.sources) > 1:
+            name = bundle.masked_name(job.name, result.mappings)
+            job.out_name = bundle.download_name(job.number, name, suffix)
+        else:
+            job.out_name = f"masked{suffix}"
+        pdf = suffix == ".pdf"
+        try:
+            with st.spinner(f"マスク済みファイルを作っています…（{job.number}）"):
+                job.masked = mask_file(
+                    job.name,
+                    job.data,
+                    result.mappings,
+                    config.pdf,
+                    choose_ocr(config) if pdf else None,
+                    job.text,
+                )
+        except FormatError as e:
+            job.error = str(e)
 
 
 def _candidate_list(reviewed: Review) -> None:
@@ -313,7 +369,7 @@ def _start_over() -> None:
     st.session_state.input_text = ""
     st.session_state.input_file = ""
     st.session_state.input_doc = None
-    st.session_state.input_bytes = None
+    st.session_state.input_bundle = None
 
 
 def _render_result(config: Config) -> None:
@@ -321,7 +377,8 @@ def _render_result(config: Config) -> None:
     result = ms.result
     assert result is not None
     components.steps(4)
-    leaks = find_leaks(result.text, result.mappings)
+    checked = bundle.without_headings(result.text) if ms.locked else result.text
+    leaks = find_leaks(checked, result.mappings)
     if leaks:
         st.error(
             f"もれチェックに失敗しました。{len(leaks)}種類の元の語が、本文に残っています。"
@@ -352,9 +409,9 @@ def _render_result(config: Config) -> None:
             mime="text/markdown",
             on_click="ignore",
         )
-    if ms.file_data is not None:
+    if ms.files:
         with main, components.card("mask9"):
-            _file_download(ms)
+            _file_downloads(ms, text)
     elif ms.file_skipped:
         main.caption("読みこんだあとで文章を書きかえたので、マスク済みファイルは作っていません。")
     with side:
@@ -379,32 +436,57 @@ def _render_result(config: Config) -> None:
             st.button("保存せずにつぎへ", on_click=_start_over)
 
 
-def _file_download(ms: state.MaskState) -> None:
+def _file_downloads(ms: state.MaskState, text: str) -> None:
     st.markdown("#### マスク済みファイル")
-    if ms.file_error:
-        st.error(ms.file_error, icon="🚨")
-        return
-    assert ms.masked_file is not None
-    suffix = ms.file_name.rpartition(".")[2].lower()
-    if suffix == "pdf":
+    if any(j.name.lower().endswith(".pdf") for j in ms.files):
         st.caption(
-            "マスクした語の文字を消して、トークンを書きこみました。"
+            "PDF：マスクした語の文字を消して、トークンを書きこみました。"
             "メタデータ・注釈・しおり・添付ファイル・フォームは消してあります。"
         )
-    else:
+    if any(not j.name.lower().endswith(".pdf") for j in ms.files):
         st.caption(
-            "元のファイルの書式のまま、マスクした語をトークンに置きかえました。"
-            "作成者・会社などのプロパティは消してあります。"
+            "Word・Excel・PowerPoint：元のファイルの書式のまま、マスクした語をトークンに"
+            "置きかえました。作成者・会社などのプロパティは消してあります。"
         )
-    for notice in ms.masked_file.notices:
-        st.warning(notice, icon="⚠️")
-    st.download_button(
-        f"マスク済みファイル（.{suffix}）でもらう",
-        ms.masked_file.data,
-        file_name=f"masked.{suffix}",
-        mime="application/pdf" if suffix == "pdf" else "application/octet-stream",
-        on_click="ignore",
-    )
+    many = len(ms.sources) > 1
+    for i, job in enumerate(ms.files):
+        suffix = Path(job.name).suffix.lower().lstrip(".")
+        if many:
+            # 画面に出すだけなので、元のファイル名を出す
+            st.markdown(f"**{job.name}** → `{job.out_name}`")
+        if job.error:
+            st.error(job.error, icon="🚨")
+            continue
+        assert job.masked is not None
+        for notice in job.masked.notices:
+            st.warning(notice, icon="⚠️")
+        st.download_button(
+            f"マスク済みファイル（.{suffix}）でもらう",
+            job.masked.data,
+            file_name=job.out_name,
+            mime="application/pdf" if suffix == "pdf" else "application/octet-stream",
+            on_click="ignore",
+            key=f"download_file_{i}",
+        )
+    done = [j for j in ms.files if j.masked is not None]
+    if many and len(done) > 1:
+        st.download_button(
+            "まとめてもらう（.zip。マスク済みテキストも入れます）",
+            _zip(done, text),
+            file_name="masked.zip",
+            mime="application/zip",
+            on_click="ignore",
+        )
+
+
+def _zip(jobs: list[state.FileJob], text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("masked.md", text)
+        for job in jobs:
+            assert job.masked is not None
+            z.writestr(job.out_name, job.masked.data)
+    return buf.getvalue()
 
 
 def _save_form(config: Config) -> None:

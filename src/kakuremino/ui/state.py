@@ -15,10 +15,29 @@ from kakuremino.store.session import SessionStore
 
 
 @dataclass
+class FileJob:
+    """マスク済みファイルを作るファイル1つ（PDF・Office）。"""
+
+    name: str
+    data: bytes
+    # まとめた中での番号（1から）
+    number: int
+    # このファイルから読んだ文章（PDF では、マスクのときの読み取り結果と見くらべる）
+    text: str
+    # 保存するときの名前（元のファイル名は使わない）
+    out_name: str = ""
+    masked: MaskedFile | None = None
+    error: str = ""
+
+
+@dataclass
 class MaskState:
     stage: Literal["input", "review", "result"] = "input"
     text: str = ""
+    # 画面に出す資料の名前（ファイルが複数なら「3つのファイル（…）」）
     file_name: str = ""
+    # 対応表に記録する、元のファイル名
+    sources: list[str] = field(default_factory=list)
     spans: list[Span] = field(default_factory=list)
     disabled: set[str] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
@@ -26,12 +45,12 @@ class MaskState:
     notices: list[str] = field(default_factory=list)
     # 本文以外の情報（PDF のメタデータなど）が始まる位置
     extras_start: int | None = None
-    # Office ファイルから読んだときの元のファイル。マスク済みファイルを作るのに使う
-    file_data: bytes | None = None
-    masked_file: MaskedFile | None = None
-    file_error: str = ""
+    # マスク済みファイルを作るファイル（PDF・Office）
+    files: list[FileJob] = field(default_factory=list)
     # 文章を書きかえたため、マスク済みファイルを作らなかった
     file_skipped: bool = False
+    # マスクしない範囲（複数のファイルをまとめたときの見出しの「## ファイル1：」）
+    locked: list[tuple[int, int]] = field(default_factory=list)
     result: MaskResult | None = None
     # 「ミノをかぶせる」のたびに作り、保存するまではここにだけある
     session: Session | None = None
