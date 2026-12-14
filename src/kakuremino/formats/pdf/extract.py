@@ -28,7 +28,14 @@ from kakuremino.formats.pdf.backend import (
     PdfReadError,
     Table,
 )
-from kakuremino.formats.pdf.ocr import OCR_DPI, OcrChoice, OcrError, OcrLine, read_cached
+from kakuremino.formats.pdf.ocr import (
+    OCR_DPI,
+    OcrChoice,
+    OcrEngine,
+    OcrError,
+    OcrLine,
+    read_cached,
+)
 from kakuremino.normalize import nfkc
 
 if TYPE_CHECKING:
@@ -334,6 +341,21 @@ def scanned_pages(content: PdfContent, config: PdfConfig) -> list[int]:
     ]
 
 
+def searchable_pages(content: PdfContent, config: PdfConfig) -> list[int]:
+    """スキャンした画像に文字の層を重ねたページ（0から数えた番号）。
+
+    画像がページの大半をおおい、文字も読み取れるページ。スキャンしたページと同じ基準
+    （SCAN_IMAGE_RATIO）で見分ける。OCR したページはふくめない。"""
+    threshold = config.scan_text_threshold
+    return [
+        i
+        for i, page in enumerate(content.pages)
+        if not page.ocr
+        and page.image_ratio >= SCAN_IMAGE_RATIO
+        and not _scanned(page, _page_items(page), threshold)
+    ]
+
+
 def ocr_page(page: Page, lines: list[OcrLine]) -> Page:
     """OCR の結果を、ページの文字に加える。位置はピクセルからポイントにする。
 
@@ -499,17 +521,28 @@ def read_content(
         return ReadResult(content)
     if ocr is None or ocr.engine is None or painter is None:
         return ReadResult(content, ocr.reason if ocr else "")
+    found, reason = ocr_pages(data, scanned, ocr.engine, painter)
     pages = list(content.pages)
-    reason = ""
+    for i, lines in found.items():
+        pages[i] = ocr_page(pages[i], lines)
+    return ReadResult(dataclasses.replace(content, pages=pages), reason, found)
+
+
+def ocr_pages(
+    data: bytes, indices: list[int], engine: OcrEngine, renderer: PageRenderer | None = None
+) -> tuple[dict[int, list[OcrLine]], str]:
+    """ページを画像にして OCR する。OCR できなかったページは結果に入れず、その理由を返す。
+
+    renderer を省くと、既定のバックエンドで画像にする。"""
+    painter: PageRenderer = renderer or _default_backend()
     found: dict[int, list[OcrLine]] = {}
-    for i in scanned:
+    reason = ""
+    for i in indices:
         try:
-            png = painter.render(data, i, OCR_DPI)
-            found[i] = read_cached(ocr.engine, png)
-            pages[i] = ocr_page(pages[i], found[i])
+            found[i] = read_cached(engine, painter.render(data, i, OCR_DPI))
         except (OcrError, PdfReadError) as e:
             reason = str(e)
-    return ReadResult(dataclasses.replace(content, pages=pages), reason, found)
+    return found, reason
 
 
 def extract_bytes(
