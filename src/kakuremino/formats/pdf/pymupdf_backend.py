@@ -119,6 +119,27 @@ def _image_ratio(page: pymupdf.Page, frame: _Frame) -> float:
     return min(1.0, sum(areas) / total)
 
 
+def _hidden_chars(page: pymupdf.Page) -> int:
+    """見えない文字（描かない・透明・あとから描いた画像の下にある）の数。空白は数えない。"""
+    # get_bboxlog の順番は、get_texttrace の seqno と同じ（描いた順）
+    images = [
+        (i, pymupdf.Rect(box))
+        for i, (kind, box) in enumerate(page.get_bboxlog())
+        if kind == "fill-image"
+    ]
+    count = 0
+    for span in page.get_texttrace():
+        x0, y0, x1, y1 = span["bbox"]
+        center = pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2)
+        if (
+            span["type"] == 3
+            or span["opacity"] == 0
+            or any(i > span["seqno"] and center in rect for i, rect in images)
+        ):
+            count += sum(1 for c in span["chars"] if c[0] > 0 and not chr(c[0]).isspace())
+    return count
+
+
 def _blocks(raw_blocks: list[list[dict[str, Any]]], frame: _Frame) -> list[Block]:
     blocks: list[Block] = []
     for raw_lines in raw_blocks:
@@ -221,6 +242,11 @@ def _extras(doc: pymupdf.Document) -> list[Extra]:
 LOCK = threading.Lock()
 
 
+def _png(page: pymupdf.Page, dpi: int) -> bytes:
+    # 注釈・フォームは描かない（中身は本文以外の情報として読み、マスク済みPDFでは消すため）
+    return bytes(page.get_pixmap(dpi=dpi, annots=False).tobytes("png"))
+
+
 class PyMuPdfBackend:
     def read(self, data: bytes) -> PdfContent:
         with LOCK:
@@ -232,8 +258,8 @@ class PyMuPdfBackend:
                 with pymupdf.open(stream=data, filetype="pdf") as doc:
                     if expose_layers(doc):
                         with pymupdf.open(stream=doc.tobytes(), filetype="pdf") as shown:
-                            return bytes(shown[index].get_pixmap(dpi=dpi).tobytes("png"))
-                    return bytes(doc[index].get_pixmap(dpi=dpi).tobytes("png"))
+                            return _png(shown[index], dpi)
+                    return _png(doc[index], dpi)
             except Exception as e:
                 raise PdfReadError(BROKEN) from e
 
@@ -284,6 +310,7 @@ class PyMuPdfBackend:
                     tables=page_tables,
                     image_ratio=_image_ratio(page, frame),
                     drawings=len(page.get_cdrawings()),
+                    hidden_chars=_hidden_chars(page),
                 )
                 for page, blocks, frame, page_tables in zip(pages, raw, frames, tables, strict=True)
             ],

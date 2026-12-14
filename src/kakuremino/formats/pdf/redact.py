@@ -385,7 +385,8 @@ def _redact_scanned_page(
     ページにもともとある文字（見えない文字の層）の元の語の場所も塗る。元の語がなくても
     作りなおす（見えない文字の層などを残さないため）。"""
     page = doc[index]
-    pix = page.get_pixmap(dpi=OCR_DPI)
+    # 注釈・フォームは描かない（OCR した画像と同じにする。中身はサニタイズで消す）
+    pix = page.get_pixmap(dpi=OCR_DPI, annots=False)
     gray = _Gray.of(pix)
     # 行ごとの文字の、ページ全体の文字の中での位置
     offsets, pos = [], 0
@@ -483,20 +484,24 @@ def mask_bytes(
     # PyMuPDF は、別々の文書でも複数のスレッドから同時に使えない
     with LOCK:
         try:
-            out, small, images, leftover = _mask(
-                data, mappings, config, {**read.ocr_lines, **layer_lines}
-            )
+            done = _mask(data, mappings, config, read.ocr_lines, layer_lines)
         except FormatError:
             raise
         except Exception as e:
             raise FormatError(BROKEN) from e
-    if leftover:
-        raise LeakError(leftover, ["PDFの中の文字列"])
+    out, small, images = done.data, done.small, done.images
+    if done.leftover:
+        raise LeakError(done.leftover, ["PDFの中の文字列"])
 
-    # 保存したPDFを読みなおして、元の語が残っていないか確かめる（§8.3 の8・§9.3）
-    check = extract.extract_bytes(out, config)
-    if leaks := find_leaks(check.text, mappings):
-        raise LeakError([m.token for m in leaks], hint=LEAK_HINT)
+    # 保存したPDFを読みなおして、元の語が残っていないか確かめる（§8.3 の8・§9.3）。
+    # 画像だけに作りなおしたページは、文字の層だけを置き換えたものを調べる
+    # （文字の層で見つけられなかった語は、画像の同じ場所を塗っていないため）
+    for checked in (out, done.layers):
+        if checked is None:
+            continue
+        check = extract.extract_bytes(checked, config)
+        if leaks := find_leaks(check.text, mappings):
+            raise LeakError([m.token for m in leaks], hint=LEAK_HINT)
     notices = []
     if read.ocr_lines:
         notices.append(SCANNED_NOTICE.format(pages=_pages(sorted(read.ocr_lines))))
@@ -522,26 +527,40 @@ def _plain_text(text: str) -> str:
     return text.replace("\r\n", "\n").strip()
 
 
+@dataclass(frozen=True)
+class _Masked:
+    data: bytes
+    small: int  # 小さな字で書いたトークンの数
+    images: list[int]  # 画像のある、文字のページ
+    leftover: list[str]  # 全体のもれチェックで見つかった語のトークン
+    # 文字の層を重ねたページだけを集め、文字の層だけを置き換えたPDF（もれチェック用）
+    layers: bytes | None
+
+
 def _mask(
     data: bytes,
     mappings: list[MappingEntry],
     config: PdfConfig,
     ocr_lines: dict[int, list[OcrLine]],
-) -> tuple[bytes, int, list[int], list[str]]:
+    layer_lines: dict[int, list[OcrLine]],
+) -> _Masked:
     with pymupdf.open(stream=data, filetype="pdf") as original:
         if original.needs_pass:
             raise FormatError("パスワードのかかったPDFは読めません。解除してから読みこんでください")
         # 非表示のレイヤーの文字も置き換えられるよう、すべて表示にして読みなおす
         if expose_layers(original):
             data = bytes(original.tobytes())
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
+    with pymupdf.open(stream=data, filetype="pdf") as doc, pymupdf.open() as layers:
         small = 0
         images = []
         for index in range(doc.page_count):
-            if index in ocr_lines:
-                small += _redact_scanned_page(
-                    doc, index, ocr_lines[index], mappings, config.min_font_size
-                )
+            if index in layer_lines:
+                # 作りなおす前に写しをとり、文字のページと同じように文字の層を置き換える
+                layers.insert_pdf(doc, from_page=index, to_page=index)
+                _redact_text_page(layers[-1], mappings, config.min_font_size)
+            lines = ocr_lines.get(index, layer_lines.get(index))
+            if lines is not None:
+                small += _redact_scanned_page(doc, index, lines, mappings, config.min_font_size)
                 continue
             page = doc[index]
             if page.get_images():
@@ -549,7 +568,11 @@ def _mask(
             small += _redact_text_page(page, mappings, config.min_font_size)
         sanitize(doc)
         out = bytes(doc.tobytes(garbage=4, deflate=True, clean=True))
+        checked = None
+        if layers.page_count:
+            sanitize(layers)
+            checked = bytes(layers.tobytes(garbage=4, deflate=True))
     # 文字の読み取りでは見えない場所（構造の情報・ページの外の文字など）も調べる
     with pymupdf.open(stream=out, filetype="pdf") as saved:
         leftover = find_raw_leaks(saved, mappings)
-    return out, small, images, leftover
+    return _Masked(out, small, images, leftover, checked)

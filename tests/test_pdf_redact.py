@@ -472,12 +472,13 @@ def _ink(data: bytes, index: int, box: tuple[float, float, float, float]) -> int
         images = page.get_images()
         assert len(images) == 1
         gray = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.Pixmap(doc, images[0][0]))
+    samples, width = bytes(gray.samples), gray.width
     x0, y0, x1, y1 = box
     return sum(
         1
         for y in range(int(y0 * PX), int(y1 * PX))
         for x in range(int(x0 * PX), int(x1 * PX))
-        if gray.samples[y * gray.width + x] < 128
+        if samples[y * width + x] < 128
     )
 
 
@@ -597,3 +598,77 @@ def test_tesseract_masks_an_offset_text_layer() -> None:
     again = "\n".join(ln.text for ln in choice.engine.read(png))
     assert fx.REDACT_NAME not in again and fx.REDACT_ORG not in again
     assert "担当" in again
+
+
+# --- #11 の1周目のレビューの指摘
+
+
+def test_forms_on_searchable_pages_are_not_drawn_into_the_image() -> None:
+    doc = pymupdf.open(stream=_searchable(), filetype="pdf")
+    widget = pymupdf.Widget()
+    widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    widget.field_name = "name"
+    widget.field_value = fx.REDACT_NAME
+    widget.rect = pymupdf.Rect(72, 500, 272, 530)
+    doc[0].add_widget(widget)
+    doc[0].add_freetext_annot(pymupdf.Rect(72, 600, 272, 630), "memo", fontsize=20)
+    data = bytes(doc.tobytes())
+    with pymupdf.open(stream=data, filetype="pdf") as check:
+        drawn = pymupdf.Pixmap(pymupdf.csGRAY, check[0].get_pixmap(dpi=OCR_DPI))
+    row = int(505 * PX) * drawn.width
+    assert any(v < 128 for v in bytes(drawn.samples)[row : row + drawn.width * 60])
+    choice, _ = _fake()
+    masked = redact.mask_bytes(data, MAPPINGS, PdfConfig(), choice)
+    # フォームの値・注釈は、画像に描かずに消す
+    assert _ink(masked.data, 0, (72, 500, 272, 530)) == 0
+    assert _ink(masked.data, 0, (72, 600, 272, 630)) == 0
+
+
+def test_words_the_text_layer_misses_stop_the_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 文字の層で語を見つけられないと、画像のその場所を塗れないので、ファイルを作らない
+    monkeypatch.setattr(redact, "_marks", lambda *a: [])
+    choice, _ = _fake()
+    with pytest.raises(LeakError):
+        redact.mask_bytes(_searchable(), MAPPINGS, PdfConfig(), choice)
+
+
+def _image_page(text: str, **kwargs: object) -> pymupdf.Document:
+    """ページ全体に画像をしき、文字を書いたPDF。"""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False)
+    pix.clear_with(230)
+    page.insert_image(page.rect, pixmap=pix)
+    page.insert_text((72, 100), text, fontname=fx.FONT, **kwargs)  # type: ignore[arg-type]
+    return doc
+
+
+def test_background_image_with_visible_text_stays_a_text_page() -> None:
+    doc = _image_page(f"{fx.REDACT_NAME}の件です。" * 3)
+    masked = redact.mask_bytes(bytes(doc.tobytes()), MAPPINGS, PdfConfig(), None)
+    plain = _plain(masked.data)
+    assert "の件です。" in plain and "[PERSON_001]" in plain and fx.REDACT_NAME not in plain
+    assert not any("文字の層" in n for n in masked.notices)
+    assert any("画像の中の文字" in n for n in masked.notices)
+
+
+def _hidden(data: bytes) -> tuple[int, list[int]]:
+    from kakuremino.formats.pdf.pymupdf_backend import PyMuPdfBackend
+
+    content = PyMuPdfBackend().read(data)
+    return content.pages[0].hidden_chars, extract.searchable_pages(content, PdfConfig())
+
+
+def test_hidden_text_is_counted() -> None:
+    text = f"{fx.REDACT_NAME}の件です。" * 3  # 空白のない27文字
+    assert _hidden(bytes(_image_page(text).tobytes())) == (0, [])
+    assert _hidden(bytes(_image_page(text, render_mode=3).tobytes())) == (27, [0])
+    assert _hidden(bytes(_image_page(text, fill_opacity=0).tobytes())) == (27, [0])
+    # 文字のあとに描いた画像の下にある文字
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), text, fontname=fx.FONT)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False)
+    pix.clear_with(230)
+    page.insert_image(page.rect, pixmap=pix, keep_proportion=False)
+    assert _hidden(bytes(doc.tobytes())) == (27, [0])
