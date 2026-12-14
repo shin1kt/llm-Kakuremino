@@ -186,20 +186,26 @@ def _detect(text: str, file_name: str, config: Config) -> None:
         st.error("辞書を読めません。「辞書・設定」で確認してください。")
         return
     detection = detect_all(text, config, dictionary, excludes, progress=progress)
-    locked = bundle.locked_ranges(text)
     # 同じ文章なら、手動での追加と ON/OFF を引きつぐ
     old = state.mask()
     same = old.text == text
     manual = [s for s in old.spans if same and s.source is Source.MANUAL]
     doc = _loaded_doc(text)
     source = _source_bundle(text)
-    loaded = _loaded_bundle()
-    single = source is None or len(source.parts) == 1
+    loaded = _loaded_bundle() if doc else None
+    single = loaded is None or len(loaded.parts) == 1
+    if single:
+        locked = []
+    elif loaded is not None and loaded.text == text:
+        locked = loaded.locked  # まとめたときの見出しの位置
+    else:
+        # 書きかえた文章では、見出しの形の行をさがす（マスク済みファイルは作らない）
+        locked = bundle.locked_ranges(text)
     st.session_state.mask_state = state.MaskState(
         stage="review",
         text=text,
         file_name=file_name,
-        sources=[p.name for p in loaded.parts] if loaded and doc else [],
+        sources=[p.name for p in loaded.parts] if loaded else [],
         spans=bundle.unlocked(detection.spans, locked) + manual,
         disabled=old.disabled if same else set(),
         warnings=detection.warnings,
@@ -210,7 +216,7 @@ def _detect(text: str, file_name: str, config: Config) -> None:
             for number, p in enumerate(source.parts if source else [], start=1)
             if p.data is not None
         ],
-        file_skipped=_has_files(loaded) and source is None and doc is not None,
+        file_skipped=_has_files(loaded) and source is None,
         locked=locked,
     )
     st.rerun()
@@ -297,12 +303,12 @@ def _render_review(config: Config) -> None:
 
 def _mask_files(ms: state.MaskState, result: MaskResult, config: Config) -> None:
     """ファイルごとに、同じ対応表でマスク済みファイルを作る。"""
-    names = bundle.masked_names(result.text, len(ms.sources))
     for job in ms.files:
         job.masked, job.error = None, ""
         suffix = Path(job.name).suffix.lower()
-        if len(ms.sources) > 1 and job.number <= len(names):
-            job.out_name = bundle.download_name(job.number, names[job.number - 1], suffix)
+        if len(ms.sources) > 1:
+            name = bundle.masked_name(job.name, result.mappings)
+            job.out_name = bundle.download_name(job.number, name, suffix)
         else:
             job.out_name = f"masked{suffix}"
         pdf = suffix == ".pdf"
@@ -369,7 +375,8 @@ def _render_result(config: Config) -> None:
     result = ms.result
     assert result is not None
     components.steps(4)
-    leaks = find_leaks(bundle.without_headings(result.text), result.mappings)
+    checked = bundle.without_headings(result.text) if ms.locked else result.text
+    leaks = find_leaks(checked, result.mappings)
     if leaks:
         st.error(
             f"もれチェックに失敗しました。{len(leaks)}種類の元の語が、本文に残っています。"

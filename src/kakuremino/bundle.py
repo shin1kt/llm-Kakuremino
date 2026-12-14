@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 
 from kakuremino.formats.base import ExtractedDoc
-from kakuremino.models import Span
+from kakuremino.models import MappingEntry, Span
 
 _HEADING = "## ファイル{n}："
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -75,25 +75,23 @@ def locked_ranges(text: str) -> list[tuple[int, int]]:
 
 
 def unlocked(spans: list[Span], locked: list[tuple[int, int]]) -> list[Span]:
-    """見出しの「## ファイル1：」の部分にかかる語を、その部分の外だけに縮める。
+    """見出しの「## ファイル1：」の部分にかかる語を、その部分の外だけにする。
 
     「ファイル1：山田商店」のように、ファイル名まで続く語は「山田商店」にする（除いてしまうと、
-    ファイル名の語がマスクされずに残るため）。すっかり中に入る語は除く。"""
-    out = []
-    for span in spans:
-        kept: Span | None = span
-        for start, end in locked:
-            if kept is None or not (kept.start < end and start < kept.end):
+    ファイル名の語がマスクされずに残るため）。前後の両方にかかる語は、両方の部分を残す。
+    すっかり中に入る語は除く。"""
+    pieces = list(spans)
+    for start, end in locked:
+        next_pieces: list[Span] = []
+        for span in pieces:
+            if not (span.start < end and start < span.end):
+                next_pieces.append(span)
                 continue
-            if kept.end > end:  # うしろ（ファイル名）にはみ出している
-                kept = _cut(kept, end, kept.end)
-            elif kept.start < start:  # 前（前の行）からかかっている
-                kept = _cut(kept, kept.start, start)
-            else:
-                kept = None
-        if kept is not None:
-            out.append(kept)
-    return out
+            for a, b in ((span.start, start), (end, span.end)):
+                if a < b and (cut := _cut(span, a, b)) is not None:
+                    next_pieces.append(cut)
+        pieces = next_pieces
+    return pieces
 
 
 def _cut(span: Span, start: int, end: int) -> Span | None:
@@ -103,9 +101,8 @@ def _cut(span: Span, start: int, end: int) -> Span | None:
     text = text.strip()
     if not text:
         return None
-    return span.model_copy(
-        update={"start": start + lead, "end": start + lead + len(text), "text": text}
-    )
+    begin = start + lead
+    return span.model_copy(update={"start": begin, "end": begin + len(text), "text": text})
 
 
 def without_headings(text: str) -> str:
@@ -115,24 +112,20 @@ def without_headings(text: str) -> str:
     return _HEADINGS.sub("## ：", text)
 
 
-def masked_names(masked_text: str, count: int) -> list[str]:
-    """マスク済みの文章の見出しから、ファイルごとのマスク済みの名前を取り出す。
+def masked_name(name: str, mappings: list[MappingEntry]) -> str:
+    """ファイル名に、対応表の置き換えをかけた名前（見出しのファイル名と同じ語がトークンになる）。
 
-    見つからないときは「ファイル1」のような名前にする。"""
-    if count == 1:
-        return []
-    names, pos = [], 0
-    for n in range(1, count + 1):
-        heading = "\n" + _HEADING.format(n=n) if n > 1 else _HEADING.format(n=n)
-        at = masked_text.find(heading, pos)
-        if at < 0 or (n == 1 and at != 0):
-            names.append(f"ファイル{n}")
-            continue
-        start = at + len(heading)
-        end = masked_text.find("\n", start)
-        names.append(masked_text[start : end if end >= 0 else None].strip() or f"ファイル{n}")
-        pos = start
-    return names
+    マスク済みの文章から見出しをさがすと、本文に同じ形の行があるときに取りちがえるので、
+    元のファイル名から作る。長い語から置き換える。"""
+    words = sorted(
+        ((w, m.token) for m in mappings for w in {m.original, *m.variants} if w),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
+    out = _one_line(name)
+    for word, token in words:
+        out = out.replace(word, token)
+    return out
 
 
 # ファイル名の長さの上限（バイト）。多くのファイルシステムの上限 255 より少なくする

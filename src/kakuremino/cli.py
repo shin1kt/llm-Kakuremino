@@ -15,8 +15,7 @@ from kakuremino.bundle import (
     Part,
     combine,
     download_name,
-    locked_ranges,
-    masked_names,
+    masked_name,
     unlocked,
     without_headings,
 )
@@ -315,7 +314,7 @@ def mask(
     if detection.warnings and yes:
         _fail("検出が不完全なため中止しました。--yes を外すか、--no-llm を付けてください")
 
-    spans = maskable(unlocked(detection.spans, locked_ranges(text)), cfg.mask)
+    spans = maskable(unlocked(detection.spans, combined.locked), cfg.mask)
     result = review(text, spans, set())
     for c in result.candidates:
         typer.echo(
@@ -345,12 +344,12 @@ def mask(
         result = review(text, spans, disabled)
 
     masked = mask_text(text, result.spans, cfg.mask)
-    if leaks := find_leaks(without_headings(masked.text), masked.mappings):
+    checked = without_headings(masked.text) if combined.locked else masked.text
+    if leaks := find_leaks(checked, masked.mappings):
         tokens = "、".join(m.token for m in leaks)
         _fail(f"もれチェックに失敗しました。元の語が本文に残っています: {tokens}")
     files: list[tuple[Path, bytes]] = []
     if file_out or file_out_dir:
-        names = masked_names(masked.text, len(parts))
         for number, part in enumerate(parts, start=1):
             if part.data is None:
                 continue
@@ -359,8 +358,11 @@ def mask(
                 target = file_out
             else:
                 assert file_out_dir is not None
-                name = download_name(number, names[number - 1], suffix) if names else ""
-                target = file_out_dir / (name or f"masked{suffix}")
+                name = masked_name(part.name, masked.mappings)
+                many = len(parts) > 1
+                target = file_out_dir / (
+                    download_name(number, name, suffix) if many else f"masked{suffix}"
+                )
             try:
                 made = mask_file(
                     part.name, part.data, masked.mappings, cfg.pdf, ocrs[number - 1], part.doc.text

@@ -28,7 +28,6 @@ def test_single_file_is_unchanged() -> None:
     assert one.text == "本文\n"
     assert one.notices == ["a.mdの注意"]
     assert one.label == "a.md"
-    assert bundle.masked_names("本文", 1) == []
 
 
 def test_files_are_joined_with_headings() -> None:
@@ -53,9 +52,16 @@ def test_spans_on_headings_are_dropped() -> None:
 
 
 def test_masked_names_and_download_names() -> None:
-    masked = "## ファイル1：[ORG_001]の見積.pdf\n\n本文\n\n## ファイル2：\n\n本文"
-    assert bundle.masked_names(masked, 2) == ["[ORG_001]の見積.pdf", "ファイル2"]
-    assert bundle.masked_names("書きかえた文章", 2) == ["ファイル1", "ファイル2"]
+    from kakuremino.models import MappingEntry
+
+    mappings = [
+        MappingEntry(
+            token="[ORG_001]", original="山田商店", type=EntityType.ORG, variants=["山田 商店"]
+        ),
+        MappingEntry(token="[ORG_002]", original="山田", type=EntityType.ORG),
+    ]
+    assert bundle.masked_name("山田商店の見積.pdf", mappings) == "[ORG_001]の見積.pdf"
+    assert bundle.masked_name("山田 商店と山田.pdf", mappings) == "[ORG_001]と[ORG_002].pdf"
     assert bundle.download_name(1, "[ORG_001]の見積.pdf", ".pdf") == "masked_1_[ORG_001]の見積.pdf"
     assert bundle.download_name(2, "a/b:c", ".docx") == "masked_2_a_b_c.docx"
     assert bundle.download_name(3, " . ", ".pdf") == "masked_3_ファイル3.pdf"
@@ -249,3 +255,46 @@ def test_cli_refuses_to_overwrite_an_input(work: Path) -> None:
     assert "入力やほかの出力と同じ" in result.output
     assert "山田商店の資料" in office_text("a.docx", src.read_bytes()).text
     assert not (work / "m.md").exists() and not list((work / "s").glob("*"))
+
+
+# --- 2周目のレビューの指摘
+
+
+def test_spans_on_both_sides_keep_both_parts() -> None:
+    text = "山田商店\n\n## ファイル2：山田商店_見積.docx"
+    span = Span(start=0, end=len(text), text=text, type=EntityType.ORG, source=Source.LLM)
+    kept = bundle.unlocked([span], bundle.locked_ranges(text))
+    assert [k.text for k in kept] == ["山田商店", "山田商店_見積.docx"]
+    assert all(text[k.start : k.end] == k.text for k in kept)
+
+
+def test_ui_uses_recorded_headings(at: AppTest) -> None:  # noqa: F811
+    """本文に見出しと同じ形の行がある（前にまとめてマスクした文章など）。"""
+    earlier = "## ファイル1：x.md\n\n山田商店\n\n## ファイル2：y.md\n\n本文"
+    second = make_office.docx_paragraphs("山田商店の資料")
+    at.file_uploader[0].set_value(
+        [("前回.md", earlier.encode(), "text/markdown"), ("新しい資料.docx", second, DOCX)]
+    ).run()
+    click(at, "かくす言葉をさがす")
+    ms = at.session_state.mask_state
+    assert len(ms.locked) == 2  # 本文の中の見出しの形の行は、固定しない
+    click(at, "ミノをかぶせる")
+    assert [j.out_name for j in ms.files] == ["masked_2_新しい資料.docx"]
+
+
+def test_ui_edited_bundle_keeps_extras_in_the_body(at: AppTest) -> None:  # noqa: F811
+    from tests.fixtures import make_fixtures
+
+    at.file_uploader[0].set_value(
+        [
+            ("a.pdf", make_fixtures.with_extras(), "application/pdf"),
+            ("b.docx", make_office.docx_paragraphs("山田商店の資料"), DOCX),
+        ]
+    ).run()
+    text = at.text_area(key="input_text").value or ""
+    at.text_area(key="input_text").set_value(text + "\n追記").run()
+    click(at, "かくす言葉をさがす")
+    ms = at.session_state.mask_state
+    assert ms.extras_start is None
+    assert not any("本文以外の情報" in m.value for m in at.markdown)
+    assert ms.file_skipped and ms.files == []
