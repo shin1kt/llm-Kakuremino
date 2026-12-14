@@ -47,6 +47,8 @@ class Page:
     image_ratio: float = 0.0
     # 図形（線や塗り）の数。文字がアウトラインになったページの判定に使う
     drawings: int = 0
+    # OCR で読み取った文字か
+    ocr: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,8 @@ class PdfContent:
     pages: list[Page]
     extras: list[Extra] = field(default_factory=list)
     attachments: int = 0  # 添付ファイルの数（中身は検査しない）
+    # 非表示のレイヤー（OCG）を、すべて表示にして読んだか
+    layers: bool = False
 
 
 BROKEN = "PDFとして読めません。ファイルが壊れていないか確かめてください"
@@ -73,3 +77,9 @@ class PdfReadError(Exception):
 
 class PdfBackend(Protocol):
     def read(self, data: bytes) -> PdfContent: ...
+
+
+class PageRenderer(Protocol):
+    def render(self, data: bytes, index: int, dpi: int) -> bytes:
+        """ページを見た目の向きで PNG にする。原点は表示範囲（CropBox）の左上。"""
+        ...

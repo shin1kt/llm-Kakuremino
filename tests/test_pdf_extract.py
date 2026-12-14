@@ -347,13 +347,13 @@ def test_reading_is_serialized() -> None:
     from kakuremino.formats.pdf import pymupdf_backend
 
     with ThreadPoolExecutor(1) as pool:
-        assert pymupdf_backend._LOCK.acquire(blocking=False)
+        assert pymupdf_backend.LOCK.acquire(blocking=False)
         try:
             future = pool.submit(read, fx.one_column())
             time.sleep(0.2)
             assert not future.done()
         finally:
-            pymupdf_backend._LOCK.release()
+            pymupdf_backend.LOCK.release()
         assert "山田太郎" in future.result(timeout=5).body
 
 

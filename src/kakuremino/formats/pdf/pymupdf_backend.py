@@ -7,6 +7,7 @@ PyMuPDF の get_text は回転前・CropBox 基準の座標を、pdfplumber は�
 座標を返すので、どちらもここで変換する。
 """
 
+import dataclasses
 import io
 import threading
 from collections import Counter
@@ -27,6 +28,7 @@ from kakuremino.formats.pdf.backend import (
     PdfReadError,
     Table,
 )
+from kakuremino.formats.pdf.sanitize import expose_layers
 
 METADATA_LABELS = {
     "title": "タイトル",
@@ -216,13 +218,24 @@ def _extras(doc: pymupdf.Document) -> list[Extra]:
 
 
 # PyMuPDF は、別々の文書でも複数のスレッドから同時に使えない（画面は利用者ごとにスレッドが分かれる）
-_LOCK = threading.Lock()
+LOCK = threading.Lock()
 
 
 class PyMuPdfBackend:
     def read(self, data: bytes) -> PdfContent:
-        with _LOCK:
+        with LOCK:
             return self._open_and_read(data)
+
+    def render(self, data: bytes, index: int, dpi: int) -> bytes:
+        with LOCK:
+            try:
+                with pymupdf.open(stream=data, filetype="pdf") as doc:
+                    if expose_layers(doc):
+                        with pymupdf.open(stream=doc.tobytes(), filetype="pdf") as shown:
+                            return bytes(shown[index].get_pixmap(dpi=dpi).tobytes("png"))
+                    return bytes(doc[index].get_pixmap(dpi=dpi).tobytes("png"))
+            except Exception as e:
+                raise PdfReadError(BROKEN) from e
 
     def _open_and_read(self, data: bytes) -> PdfContent:
         try:
@@ -235,6 +248,11 @@ class PyMuPdfBackend:
                     "パスワードのかかったPDFは読めません。解除してから読みこんでください"
                 )
             try:
+                # 非表示のレイヤーの文字も読めるよう、すべて表示にして読みなおす
+                if expose_layers(doc):
+                    data = bytes(doc.tobytes())
+                    with pymupdf.open(stream=data, filetype="pdf") as shown:
+                        return dataclasses.replace(self._read(shown, data), layers=True)
                 return self._read(doc, data)
             except Exception as e:
                 # 開けても、中身の一部が壊れていることがある

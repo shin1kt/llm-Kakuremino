@@ -141,7 +141,8 @@ def test_pdf_upload_shows_notices_and_extras(at: AppTest) -> None:
 
 def test_scanned_pdf_needs_ocr(at: AppTest) -> None:
     at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
-    assert any("OCRが必要です" in w.value for w in at.warning)
+    # Tesseract があれば OCR する（この画像には文字がない）。なければ OCR が必要と出す
+    assert any("2ページ" in w.value and "OCR" in w.value for w in at.warning)
 
 
 def test_broken_pdf_shows_error(at: AppTest) -> None:
@@ -154,7 +155,7 @@ def test_notices_and_extras_survive_editing(at: AppTest) -> None:
     scanned = at.text_area(key="input_text").value or ""
     at.text_area(key="input_text").set_value(scanned + "\n書きたした文章").run()
     click(at, "かくす言葉をさがす")
-    assert any("OCRが必要です" in w.value for w in at.warning)
+    assert any("2ページ" in w.value and "OCR" in w.value for w in at.warning)
 
     click(at, "資料をえらびなおす")
     at.file_uploader[0].upload("a.pdf", make_fixtures.with_extras(), "application/pdf").run()
@@ -162,21 +163,21 @@ def test_notices_and_extras_survive_editing(at: AppTest) -> None:
     at.text_area(key="input_text").set_value("追記\n" + text.replace("\r", "")).run()
     click(at, "かくす言葉をさがす")
     assert any("本文以外の情報" in m.value for m in at.markdown)
-    assert not any("OCRが必要です" in w.value for w in at.warning)
+    assert not any("OCR" in w.value for w in at.warning)
 
 
 def test_notices_are_dropped_for_unrelated_text(at: AppTest) -> None:
     at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
     at.text_area(key="input_text").set_value(TEXT).run()
-    assert not any("OCRが必要です" in w.value for w in at.warning)
+    assert not any("OCR" in w.value for w in at.warning)
     click(at, "かくす言葉をさがす")
-    assert not any("OCRが必要です" in w.value for w in at.warning)
+    assert not any("OCR" in w.value for w in at.warning)
 
 
 def test_failed_upload_drops_previous_notices(at: AppTest) -> None:
     at.file_uploader[0].upload("s.pdf", make_fixtures.scanned(), "application/pdf").run()
     at.file_uploader[0].upload("b.pdf", b"%PDF broken", "application/pdf").run()
-    assert not any("OCRが必要です" in w.value for w in at.warning)
+    assert not any("OCR" in w.value for w in at.warning)
 
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -236,3 +237,16 @@ def test_edited_upload_gives_no_masked_file(at: AppTest) -> None:
     click(at, "ミノをかぶせる")
     assert at.session_state.mask_state.masked_file is None
     assert not [b for b in at.get("download_button") if "マスク済みファイル" in b.proto.label]
+
+
+def test_pdf_upload_gives_masked_pdf(at: AppTest, tmp_path: Path) -> None:
+    from kakuremino.config import PdfConfig
+    from kakuremino.formats.pdf.extract import extract_bytes
+
+    (tmp_path / "d.csv").write_text(f"{make_fixtures.REDACT_NAME},PERSON\n", encoding="utf-8")
+    at.file_uploader[0].upload("a.pdf", make_fixtures.to_redact(), "application/pdf").run()
+    click(at, "かくす言葉をさがす")
+    click(at, "ミノをかぶせる")
+    assert any("マスク済みファイル（.pdf）" in b.proto.label for b in at.get("download_button"))
+    masked = at.session_state.mask_state.masked_file.data
+    assert make_fixtures.REDACT_NAME not in extract_bytes(masked, PdfConfig()).text

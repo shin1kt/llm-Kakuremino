@@ -89,6 +89,8 @@ class MaskConfig(_Section):
 
 class PdfConfig(_Section):
     scan_text_threshold: int = Field(default=20, ge=0)
+    # スキャンしたページを OCR するか
+    ocr: bool = True
     ocr_engine: Literal["tesseract", "ollama_vision"] = "tesseract"
     ocr_vision_model: str = "qwen2.5vl:7b"
     min_font_size: float = Field(default=4, gt=0)
