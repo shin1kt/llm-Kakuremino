@@ -87,7 +87,10 @@ def _char_boxes(word: _Word) -> list[BBox | None]:
 
 
 def _lines(words: list[_Word]) -> list[OcrLine]:
-    """語を行にまとめる。語のあいだは、すき間が文字の高さの半分より広いときだけ空白にする。"""
+    """語を行にまとめる。語のあいだは、すき間が文字の高さの半分より広いときだけ空白にする。
+
+    英数字どうしの語のあいだは、ふつうの空白の幅（高さの1割より広い）でも空白にする
+    （Tesseract は英語の語を空白で分けるため）。"""
     rows: OrderedDict[tuple[int, int, int], list[_Word]] = OrderedDict()
     for word in words:
         rows.setdefault(word.key, []).append(word)
@@ -96,7 +99,9 @@ def _lines(words: list[_Word]) -> list[OcrLine]:
         text, boxes = "", list[BBox | None]()
         height = max(w.box[3] - w.box[1] for w in row)
         for prev, word in zip([None, *row], row, strict=False):
-            if prev is not None and word.box[0] - prev.box[2] > height * 0.5:
+            gap = word.box[0] - prev.box[2] if prev is not None else 0.0
+            latin = prev is not None and prev.text[-1].isascii() and word.text[0].isascii()
+            if prev is not None and gap > height * (0.1 if latin else 0.5):
                 text += " "
                 boxes.append(None)
             text += word.text

@@ -25,14 +25,22 @@ def _strip_structure(doc: pymupdf.Document) -> None:
     catalog = doc.pdf_catalog()
     for key in ("StructTreeRoot", "MarkInfo"):
         doc.xref_set_key(catalog, key, "null")
-    keys = tuple(k.decode() for k in TEXT_KEYS if k != b"T")
+    object_keys = tuple(k for k in TEXT_KEYS if k != b"T")  # /T はほかの意味でも使われる
     for xref in range(1, doc.xref_length()):
         try:
-            if doc.xref_is_stream(xref) and doc.xref_get_key(xref, "Subtype")[1] == "/Form":
-                doc.update_stream(xref, strip_keys(doc.xref_stream(xref) or b"", TEXT_KEYS))
-            for key in keys:
-                if doc.xref_get_key(xref, key)[0] != "null":
-                    doc.xref_set_key(xref, key, "null")
+            if doc.xref_is_stream(xref):
+                if doc.xref_get_key(xref, "Subtype")[1] == "/Form":
+                    doc.update_stream(xref, strip_keys(doc.xref_stream(xref) or b"", TEXT_KEYS))
+                for name in (k.decode() for k in object_keys):
+                    if doc.xref_get_key(xref, name)[0] != "null":
+                        doc.xref_set_key(xref, name, "null")
+                continue
+            # 入れ子の辞書（ページの /Resources の /Properties など）の中のキーも消す
+            obj = doc.xref_object(xref, compressed=True)
+            raw = obj.encode("utf-8", "surrogateescape")
+            stripped = strip_keys(raw, object_keys)
+            if stripped != raw:
+                doc.update_object(xref, stripped.decode("utf-8", "surrogateescape"))
         except Exception:  # 壊れた・空のオブジェクト
             continue
     for page in doc.pages():

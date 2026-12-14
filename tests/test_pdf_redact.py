@@ -375,3 +375,50 @@ def test_raw_scan_reads_pdf_strings() -> None:
     found = [v for _, _, v in scan.strings(b"(a\\(b\\)) <feff5c71> (x(y)z) <<>> (\\101)")]
     assert found == [b"a(b)", b"\xfe\xff\x5c\x71", b"x(y)z", b"A"]
     assert scan.strip_keys(b"<</ActualText (x(y)) /MCID 0>>", (b"ActualText",)) == b"<< /MCID 0>>"
+
+
+# --- 3周目のレビューの指摘
+
+
+@pytest.mark.parametrize(
+    ("media", "crop"),
+    [((0, 0, 600, 800), (10, 10, 590, 790)), ((100, 100, 700, 900), None)],
+)
+def test_text_at_the_edges_stays_with_offset_boxes(
+    media: tuple[int, ...], crop: tuple[int, ...] | None
+) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.set_mediabox(pymupdf.Rect(media))
+    if crop:
+        page.set_cropbox(pymupdf.Rect(crop))
+    page.insert_text((5, 15), "TOPLEFT", fontname="helv")
+    page.insert_text((100, 200), f"{fx.REDACT_NAME}の件", fontname=fx.FONT)
+    masked = redact.mask_bytes(bytes(doc.tobytes()), MAPPINGS, PdfConfig(), None).data
+    assert "TOPLEFT" in _plain(masked) and "[PERSON_001]" in _plain(masked)
+
+
+def test_latin_words_from_ocr_keep_their_spaces() -> None:
+    tsv = "\t".join(["level", *"abcdefghijk"]) + "\n"
+    for i, (word, left) in enumerate([("Contact", 0), ("Smith", 154), ("今日", 270)]):
+        width = 140 if i == 0 else 102
+        tsv += "\t".join(["5", "1", "1", "1", "1", str(i + 1), str(left), "0", str(width), "40"])
+        tsv += f"\t95\t{word}\n"
+    assert [ln.text for ln in ocr.parse_tsv(tsv)] == ["Contact Smith今日"]
+
+
+def test_nested_alt_next_to_a_font_is_removed() -> None:
+    names = [MappingEntry(token="[PERSON_009]", original="SECRETNAME", type=T.PERSON)]
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "hello", fontname="helv")
+    res = doc.xref_get_key(page.xref, "Resources")[1].split()[0]
+    font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    doc.update_object(
+        int(res),
+        f"<< /Font << /F9 {font} >> /Properties << /MC0 << /Alt (SECRETNAME) >> >> >>",
+    )
+    xref = page.get_contents()[0]
+    doc.update_stream(xref, b"/Span /MC0 BDC " + doc.xref_stream(xref) + b" EMC")
+    masked = redact.mask_bytes(bytes(doc.tobytes()), names, PdfConfig(), None).data
+    assert b"SECRETNAME" not in _raw(masked)

@@ -222,7 +222,8 @@ def _clear_outside(page: pymupdf.Page) -> None:
 
     表示範囲の外の文字は、PyMuPDF では読み取れないので、元の語かどうか確かめられない。
     見えない場所なので、すべて消す。"""
-    box = page.cropbox
+    # 墨消しの位置は、表示範囲の左上を原点にした、回転する前の座標で書く
+    box = pymupdf.Rect(0, 0, page.cropbox.width, page.cropbox.height)
     far = 1e5
     for rect in (
         pymupdf.Rect(-far, -far, far, box.y0),

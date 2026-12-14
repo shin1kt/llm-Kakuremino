@@ -134,8 +134,8 @@ def _text_streams(doc: pymupdf.Document) -> set[int]:
     return xrefs
 
 
-# フォントの情報（/Registry (Adobe) /Ordering (Japan1) など）。利用者の書いた文字は入らない
-_FONT_OBJECT = re.compile(r"/Type\s*/(?:Font|FontDescriptor)\b|/Registry\s*\(")
+# フォントの情報の値（/Registry (Adobe) /Ordering (Japan1) など）。利用者の書いた文字は入らない
+_FONT_KEY = re.compile(rb"/(?:Registry|Ordering|FontFamily|CharSet|Panose)\s*$")
 
 
 def all_strings(doc: pymupdf.Document) -> Iterator[bytes]:
@@ -145,8 +145,9 @@ def all_strings(doc: pymupdf.Document) -> Iterator[bytes]:
             obj = doc.xref_object(xref, compressed=True)
         except Exception:  # 壊れた・空のオブジェクト
             continue
-        if not _FONT_OBJECT.search(obj):
-            for _, _, value in strings(obj.encode("latin-1", "replace")):
+        raw = obj.encode("latin-1", "replace")
+        for start, _, value in strings(raw):
+            if not _FONT_KEY.search(raw[max(0, start - 20) : start]):
                 yield value
         if xref in streams:
             for _, _, value in strings(doc.xref_stream(xref) or b"", content=True):
