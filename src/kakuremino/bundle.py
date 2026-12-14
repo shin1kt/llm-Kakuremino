@@ -75,8 +75,44 @@ def locked_ranges(text: str) -> list[tuple[int, int]]:
 
 
 def unlocked(spans: list[Span], locked: list[tuple[int, int]]) -> list[Span]:
-    """見出しの「## ファイル1：」の部分にかかる語を除く。"""
-    return [s for s in spans if not any(s.start < end and start < s.end for start, end in locked)]
+    """見出しの「## ファイル1：」の部分にかかる語を、その部分の外だけに縮める。
+
+    「ファイル1：山田商店」のように、ファイル名まで続く語は「山田商店」にする（除いてしまうと、
+    ファイル名の語がマスクされずに残るため）。すっかり中に入る語は除く。"""
+    out = []
+    for span in spans:
+        kept: Span | None = span
+        for start, end in locked:
+            if kept is None or not (kept.start < end and start < kept.end):
+                continue
+            if kept.end > end:  # うしろ（ファイル名）にはみ出している
+                kept = _cut(kept, end, kept.end)
+            elif kept.start < start:  # 前（前の行）からかかっている
+                kept = _cut(kept, kept.start, start)
+            else:
+                kept = None
+        if kept is not None:
+            out.append(kept)
+    return out
+
+
+def _cut(span: Span, start: int, end: int) -> Span | None:
+    text = span.text[start - span.start : end - span.start]
+    # 前後の空白は語に入れない
+    lead = len(text) - len(text.lstrip())
+    text = text.strip()
+    if not text:
+        return None
+    return span.model_copy(
+        update={"start": start + lead, "end": start + lead + len(text), "text": text}
+    )
+
+
+def without_headings(text: str) -> str:
+    """もれチェック用。見出しの「## ファイル1：」の部分を除いた文章。
+
+    その部分はマスクしないので、数字の「1」などをマスクしたときに、もれとまちがえないように。"""
+    return _HEADINGS.sub("## ：", text)
 
 
 def masked_names(masked_text: str, count: int) -> list[str]:
@@ -99,9 +135,19 @@ def masked_names(masked_text: str, count: int) -> list[str]:
     return names
 
 
+# ファイル名の長さの上限（バイト）。多くのファイルシステムの上限 255 より少なくする
+_MAX_NAME_BYTES = 200
+
+
 def download_name(n: int, masked_name: str, suffix: str) -> str:
-    """マスク済みファイルの保存名。元のファイル名は使わない（社名などが入ることがあるため）。"""
+    """マスク済みファイルの保存名。元のファイル名は使わない（社名などが入ることがあるため）。
+
+    トークンは元の語より長いことが多いので、長すぎる名前は、拡張子を残して切りつめる。"""
     stem = _UNSAFE.sub("_", masked_name).strip(" .") or f"ファイル{n}"
-    if not stem.lower().endswith(suffix.lower()):
-        stem += suffix
-    return f"masked_{n}_{stem}"
+    if stem.lower().endswith(suffix.lower()):
+        stem = stem[: len(stem) - len(suffix)]
+    prefix = f"masked_{n}_"
+    room = _MAX_NAME_BYTES - len(prefix.encode()) - len(suffix.encode())
+    while len(stem.encode()) > room:
+        stem = stem[:-1]
+    return f"{prefix}{stem.rstrip(' .') or f'ファイル{n}'}{suffix}"

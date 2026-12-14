@@ -369,7 +369,7 @@ def _render_result(config: Config) -> None:
     result = ms.result
     assert result is not None
     components.steps(4)
-    leaks = find_leaks(result.text, result.mappings)
+    leaks = find_leaks(bundle.without_headings(result.text), result.mappings)
     if leaks:
         st.error(
             f"もれチェックに失敗しました。{len(leaks)}種類の元の語が、本文に残っています。"

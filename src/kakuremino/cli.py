@@ -11,7 +11,15 @@ import typer
 from pydantic import ValidationError
 
 from kakuremino import workflow
-from kakuremino.bundle import Part, combine, download_name, locked_ranges, masked_names, unlocked
+from kakuremino.bundle import (
+    Part,
+    combine,
+    download_name,
+    locked_ranges,
+    masked_names,
+    unlocked,
+    without_headings,
+)
 from kakuremino.config import Config, ConfigError, MaskConfig, load_config
 from kakuremino.detect import detect_all
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
@@ -337,7 +345,7 @@ def mask(
         result = review(text, spans, disabled)
 
     masked = mask_text(text, result.spans, cfg.mask)
-    if leaks := find_leaks(masked.text, masked.mappings):
+    if leaks := find_leaks(without_headings(masked.text), masked.mappings):
         tokens = "、".join(m.token for m in leaks)
         _fail(f"もれチェックに失敗しました。元の語が本文に残っています: {tokens}")
     files: list[tuple[Path, bytes]] = []
@@ -363,6 +371,12 @@ def mask(
                 label = f"{part.name}：" if len(parts) > 1 else ""
                 typer.secho(f"注意: {label}{notice}", fg=typer.colors.YELLOW, err=True)
             files.append((target, made.data))
+
+    # 書き出す前に、入力やほかの出力を上書きしないか確かめる
+    targets = [t.resolve() for t, _ in files]
+    others = {p.resolve() for p in (*input_files, out, dump_detections) if p}
+    if len(set(targets)) < len(targets) or set(targets) & others:
+        _fail("マスク済みファイルの出力先が、入力やほかの出力と同じです", 2)
 
     # 対応表がないと元に戻せないので、先に保存する
     session = workflow.make_session(masked, cfg, [p.name for p in parts])

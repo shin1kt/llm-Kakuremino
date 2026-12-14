@@ -199,3 +199,53 @@ def test_cli_dir_needs_a_maskable_file(work: Path) -> None:
         ],
     )
     assert result.exit_code == 2
+
+
+# --- 1周目のレビューの指摘
+
+
+def test_heading_numbers_are_not_leaks(work: Path) -> None:
+    (work / "d.csv").write_text("山田商店,ORG\n1,ID\n", encoding="utf-8")
+    (work / "a.md").write_text("第1回 山田商店", encoding="utf-8")
+    (work / "b.md").write_text("連絡します", encoding="utf-8")
+    _mask(work, str(work / "a.md"), str(work / "b.md"))
+    text = (work / "out.md").read_text(encoding="utf-8")
+    assert "## ファイル1：a.md" in text and "第[ID_001]回" in text
+
+
+def test_spans_running_into_file_names_are_trimmed() -> None:
+    text = "## ファイル1：山田商店_見積.docx\n\n本文"
+    locked = bundle.locked_ranges(text)
+    span = Span(start=3, end=13, text="ファイル1：山田商店", type=EntityType.ORG, source=Source.LLM)
+    assert text[3:13] == span.text
+    (kept,) = bundle.unlocked([span], locked)
+    assert (kept.start, kept.end, kept.text) == (9, 13, "山田商店")
+    assert text[kept.start : kept.end] == kept.text
+    before = Span(start=0, end=4, text="前\n##", type=EntityType.ORG, source=Source.LLM)
+    shifted = "前\n## ファイル1：x"
+    assert [s.text for s in bundle.unlocked([before], bundle.locked_ranges(shifted))] == ["前"]
+
+
+def test_long_names_are_cut() -> None:
+    name = bundle.download_name(12, "[ORG_001]" + "あ" * 120 + ".docx", ".docx")
+    assert len(name.encode()) <= 200
+    assert name.startswith("masked_12_[ORG_001]あ") and name.endswith("あ.docx")
+
+
+def test_cli_refuses_to_overwrite_an_input(work: Path) -> None:
+    out = work / "o"
+    out.mkdir()
+    src = out / "masked.docx"
+    src.write_bytes(make_office.docx_paragraphs("山田商店の資料"))
+    result = runner.invoke(
+        app,
+        [
+            *["mask", str(src), "--out", str(work / "m.md"), "--file-out-dir", str(out)],
+            *["--session-pass-env", "KP", "--no-llm", "--yes", "--config", str(work / "c.toml")],
+        ],
+        env={"KP": "pw"},
+    )
+    assert result.exit_code == 2
+    assert "入力やほかの出力と同じ" in result.output
+    assert "山田商店の資料" in office_text("a.docx", src.read_bytes()).text
+    assert not (work / "m.md").exists() and not list((work / "s").glob("*"))
