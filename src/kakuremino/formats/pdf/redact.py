@@ -505,10 +505,11 @@ def mask_bytes(
     if leaks := find_leaks(check.text, mappings):
         raise LeakError([m.token for m in leaks], hint=LEAK_HINT)
     # 画像がページの大半をおおうが、文字の層を重ねたページとはみなさなかった文字のページ
+    # （インライン画像は images に入らないので、画像の割合だけで決める）
     large = [
         i
         for i, page in enumerate(read.content.pages)
-        if i in images and page.image_ratio >= extract.SCAN_IMAGE_RATIO
+        if not page.ocr and i not in searchable and page.image_ratio >= extract.SCAN_IMAGE_RATIO
     ]
     notices = []
     if read.ocr_lines:

@@ -723,3 +723,21 @@ def test_leak_check_keeps_page_order(monkeypatch: pytest.MonkeyPatch) -> None:
     first, middle_at, last = (seen[0].find(w) for w in ("<!-- page 1", "あいだの", "<!-- page 3"))
     assert -1 < first < middle_at < last
     assert "[PERSON_001]" in seen[0] and fx.REDACT_NAME not in seen[0]
+
+
+# --- #11 の3周目のレビューの指摘
+
+
+def test_large_inline_image_gets_the_notice() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), f"{fx.REDACT_NAME}の件です。" * 3, fontname=fx.FONT)
+    xref = page.get_contents()[0]
+    inline = b"q 612 0 0 792 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \xe0 EI Q\n"
+    doc.update_stream(xref, inline + doc.xref_stream(xref))
+    data = bytes(doc.tobytes())
+    with pymupdf.open(stream=data, filetype="pdf") as check:
+        assert check[0].get_images() == []  # インライン画像は get_images に出ない
+    masked = redact.mask_bytes(data, MAPPINGS, PdfConfig(), None)
+    assert "[PERSON_001]" in _plain(masked.data)
+    assert any("画像がページの大半" in n for n in masked.notices)
