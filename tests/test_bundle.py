@@ -331,3 +331,28 @@ def test_ui_manual_add_across_a_heading_keeps_body_words(at: AppTest) -> None:  
     assert texts.count("山田商店") == 2  # 見出しと本文の両方
     click(at, "ミノをかぶせる")
     assert "山田商店" not in at.session_state.mask_state.result.text
+
+
+# --- 4周目のレビューの指摘
+
+
+def test_spread_is_fast_for_many_spans() -> None:
+    import time
+
+    text = "山田商店 " * 5000
+    spans = [
+        Span(
+            start=i * 5,
+            end=i * 5 + 4,
+            text="山田商店",
+            type=EntityType.ORG,
+            source=Source.DICTIONARY,
+        )
+        for i in range(5000)
+    ]
+    began = time.perf_counter()
+    assert bundle.spread(text, spans, []) == spans
+    locked_text = "## ファイル1：a\n\n" + text
+    shifted = [s.model_copy(update={"start": s.start + 14, "end": s.end + 14}) for s in spans]
+    assert len(bundle.spread(locked_text, shifted, bundle.locked_ranges(locked_text))) == 5000
+    assert time.perf_counter() - began < 2

@@ -100,8 +100,12 @@ def spread(text: str, spans: list[Span], locked: list[tuple[int, int]]) -> list[
 
     「ファイル1：山田商店」を「山田商店」に縮めても、もとの語は見出しにしかないので、
     本文の「山田商店」は見つかっていない。縮めた語として、本文でもマスクするため。"""
+    if not locked:
+        return list(spans)
     kept = unlocked(spans, locked)
-    cut = {s.text: (s.type, s.source) for s in kept if s not in spans}
+    # 縮めた語は新しく作ったもの。元のままの語は同じもの（is）なので、id で見分ける
+    original = {id(s) for s in spans}
+    cut = {s.text: (s.type, s.source) for s in kept if id(s) not in original}
     if not cut:
         return kept
     seen = {(s.start, s.end) for s in kept}
