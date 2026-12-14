@@ -114,12 +114,14 @@ def _write(path: Path, data: bytes) -> None:
         _fail(f"書き込めません: {path}（{e.strerror}）", 2)
 
 
-def _store(cfg: Config) -> SessionStore:
-    """対応表の保存先。設定の日数より古い対応表は、ここで消す。"""
+def _store(cfg: Config, keep: str | None = None) -> SessionStore:
+    """対応表の保存先。設定の日数より古い対応表は、ここで消す（keep の対応表は消さない）。
+
+    消せなくても、マスク・復元は止めない。"""
     store = SessionStore(cfg.store.session_dir)
     try:
-        removed = store.purge(cfg.store.auto_delete_days)
-    except OSError:
+        removed = store.purge(cfg.store.auto_delete_days, keep=frozenset([keep] if keep else []))
+    except Exception:
         typer.secho("注意: 古い対応表を消せませんでした", fg=typer.colors.YELLOW, err=True)
     else:
         if removed:
@@ -361,7 +363,7 @@ def restore(
     text = "" if office_file else _read_text(input_file)
     password = _password(session_pass_env, confirm=False)
     try:
-        loaded = _store(cfg).load(session, password)
+        loaded = _store(cfg, keep=session).load(session, password)
     except (SessionError, WrongPasswordError) as e:
         _fail(str(e))
     factor: Decimal | None = workflow.scale_factor(loaded)

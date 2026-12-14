@@ -98,7 +98,8 @@ class PdfConfig(_Section):
 
 class StoreConfig(_Section):
     session_dir: UserPath = Path("~/.kakuremino/sessions")
-    auto_delete_days: int = Field(default=0, ge=0)
+    # 0 = 自動削除しない。上限は100年（日時の計算があふれないように）
+    auto_delete_days: int = Field(default=0, ge=0, le=36500)
 
 
 class Config(_Section):

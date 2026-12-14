@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, field_validator
 
 from kakuremino import log
 from kakuremino.files import write_private
@@ -26,6 +26,12 @@ class SessionInfo(BaseModel):
     created_at: datetime
     count: int
     memo: str = ""
+
+    @field_validator("created_at")
+    @classmethod
+    def _aware(cls, value: datetime) -> datetime:
+        """時差のない日時は、このPCの時差とみなす（新しい・古い順に並べられるように）。"""
+        return value if value.tzinfo is not None else value.astimezone()
 
 
 class _File(BaseModel):
@@ -110,16 +116,20 @@ class SessionStore:
         except FileNotFoundError:
             raise SessionError("対応表が見つかりません") from None
 
-    def purge(self, days: int, now: datetime | None = None) -> int:
+    def purge(
+        self, days: int, now: datetime | None = None, keep: frozenset[str] = frozenset()
+    ) -> int:
         """作ってから days 日より古い対応表を消す。消した数を返す。days が0なら消さない。
 
-        日時は暗号化されていない情報（created_at）で判断する。読めないファイルは消さない。"""
+        日時は暗号化されていない情報（created_at）で判断する。読めないファイルは消さない。
+        keep の対応表（いまから使うもの）は、古くても消さない。"""
         if days <= 0:
             return 0
         now = now or datetime.now().astimezone()
         removed = 0
+        keep = frozenset(str(uuid.UUID(k)) for k in keep if _is_uuid(k))
         for info in self.list():
-            if expires_at(info, days) > now:
+            if info.session_id in keep or expires_at(info, days) > now:
                 continue
             try:
                 self._path(info.session_id).unlink()
@@ -131,9 +141,17 @@ class SessionStore:
         return removed
 
 
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
 def expires_at(info: SessionInfo, days: int) -> datetime:
-    """自動で消える日時。"""
-    created = info.created_at
-    if created.tzinfo is None:
-        created = created.astimezone()
-    return created + timedelta(days=days)
+    """自動で消える日時。遠い先で日時の範囲をこえるときは、いちばん遠い日時にする。"""
+    try:
+        return info.created_at + timedelta(days=days)
+    except OverflowError:
+        return datetime.max.replace(tzinfo=info.created_at.tzinfo)

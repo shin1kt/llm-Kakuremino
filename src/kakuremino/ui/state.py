@@ -77,7 +77,7 @@ def purge_once(config: Config) -> None:
         return
     try:
         st.session_state.purged = store(config).purge(config.store.auto_delete_days)
-    except OSError:
+    except Exception:  # 消せなくても、画面は使えるようにする
         st.session_state.purged = -1
 
 

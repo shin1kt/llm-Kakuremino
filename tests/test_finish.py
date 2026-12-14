@@ -193,3 +193,62 @@ def test_readme_commands_are_valid(args: list[str]) -> None:
     """README のコマンドの、サブコマンドとオプションが実在すること（--help で止める）。"""
     result = runner.invoke(cli.app, [*args, "--help"])
     assert result.exit_code == 0, result.output
+
+
+# --- 1周目のレビューの指摘
+
+
+def test_restore_keeps_the_session_it_uses(tmp_path: Path) -> None:
+    now = datetime.now().astimezone()
+    store = SessionStore(tmp_path / "s")
+    old = _saved(store, 40, now)
+    reply = tmp_path / "reply.md"
+    reply.write_text("[ORG_001]の件", encoding="utf-8")
+    args = ["restore", str(reply), "--session", old, "--out", str(tmp_path / "r.md")]
+    args += ["--session-pass-env", "KP", "--config", str(_config(tmp_path, 30))]
+    result = runner.invoke(cli.app, args, env={"KP": "合言葉"})
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "r.md").read_text(encoding="utf-8").startswith("山田商店")
+
+
+def _naive_and_aware(tmp_path: Path) -> SessionStore:
+    store = SessionStore(tmp_path / "s")
+    now = datetime.now().astimezone()
+    _saved(store, 40, now)
+    path = next((tmp_path / "s").iterdir())
+    data = path.read_text(encoding="utf-8")
+    created = re.search(r'"created_at":"([^"]+)"', data)
+    assert created
+    path.write_text(data.replace(created.group(1), "2020-01-01T00:00:00"), encoding="utf-8")
+    _saved(store, 1, now)
+    return store
+
+
+def test_naive_dates_are_listed_and_purged(tmp_path: Path) -> None:
+    store = _naive_and_aware(tmp_path)
+    assert len(store.list()) == 2
+    assert store.purge(30) == 1  # 時差のない古い日時のファイルも、古ければ消す
+    assert len(store.list()) == 1
+
+
+def test_purge_failure_does_not_stop_the_ui(
+    ui_app: AppTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(self: SessionStore, days: int, **_: object) -> int:
+        raise TypeError("x")
+
+    monkeypatch.setattr(SessionStore, "purge", boom)
+    ui_app.run()
+    assert not ui_app.exception
+    assert ui_app.session_state.purged == -1
+    assert any("自動で削除できませんでした" in w.value for w in ui_app.warning)
+
+
+def test_far_expiry_does_not_overflow(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    _saved(store, 1, datetime.now().astimezone())
+    info = store.list()[0]
+    assert expires_at(info, 999_999_999).year == 9999
+    assert store.purge(36500) == 0
+    with pytest.raises(ValueError):
+        StoreConfig(auto_delete_days=36501)
