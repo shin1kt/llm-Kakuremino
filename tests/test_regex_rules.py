@@ -259,6 +259,9 @@ def test_negative(t: T, text: str) -> None:
         (T.AMOUNT, "2. 500円を払う", "500円"),
         (T.AMOUNT, "サイズは10, 100円", "100円"),
         (T.AMOUNT, "$100, 200", "$100"),
+        # 先頭が4けた以上のものや、小数点の前に「,」があるものも、先頭から検出する
+        (T.AMOUNT, "単価12345,.990円", "12345,.990円"),
+        (T.AMOUNT, "単価1,234,.56円", "1,234,.56円"),
     ],
 )
 def test_context(t: T, text: str, expected: str) -> None:
@@ -286,3 +289,13 @@ def test_only_selected_types() -> None:
 )
 def test_number_next_to_other_digits(text: str, number: str) -> None:
     assert any(number in s for s in found(text, T.ID))
+
+
+def test_many_dotted_numbers_do_not_hang() -> None:
+    # 「1.111」は区切りとも小数とも読めるが、ためす組み合わせが倍々に増えないこと（#14）
+    import time
+
+    text = "1.111万" * 40 + "人"
+    started = time.monotonic()
+    assert found(text, T.AMOUNT) == []
+    assert time.monotonic() - started < 1
