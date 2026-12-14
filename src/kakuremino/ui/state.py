@@ -71,6 +71,16 @@ def store(config: Config) -> SessionStore:
     return SessionStore(config.store.session_dir)
 
 
+def purge_once(config: Config) -> None:
+    """画面を開いたときに1回だけ、設定の日数より古い対応表を消す。消した数を覚えておく。"""
+    if "purged" in st.session_state:
+        return
+    try:
+        st.session_state.purged = store(config).purge(config.store.auto_delete_days)
+    except OSError:
+        st.session_state.purged = -1
+
+
 def init(config: Config) -> None:
     defaults: dict[str, Any] = {
         "mask_state": MaskState(),

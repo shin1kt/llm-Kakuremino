@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.scripts]
-kakuremino = "kakuremino.cli:app"
+kakuremino = "kakuremino.cli:run"
 
 [build-system]
 requires = ["hatchling"]

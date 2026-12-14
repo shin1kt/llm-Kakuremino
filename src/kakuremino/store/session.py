@@ -2,11 +2,12 @@
 
 import base64
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
+from kakuremino import log
 from kakuremino.files import write_private
 from kakuremino.models import MappingEntry, Session
 from kakuremino.store.crypto import decrypt, encrypt
@@ -108,3 +109,31 @@ class SessionStore:
             self._path(session_id).unlink()
         except FileNotFoundError:
             raise SessionError("対応表が見つかりません") from None
+
+    def purge(self, days: int, now: datetime | None = None) -> int:
+        """作ってから days 日より古い対応表を消す。消した数を返す。days が0なら消さない。
+
+        日時は暗号化されていない情報（created_at）で判断する。読めないファイルは消さない。"""
+        if days <= 0:
+            return 0
+        now = now or datetime.now().astimezone()
+        removed = 0
+        for info in self.list():
+            if expires_at(info, days) > now:
+                continue
+            try:
+                self._path(info.session_id).unlink()
+            except FileNotFoundError:
+                continue
+            removed += 1
+        if removed:
+            log.event("sessions_purged", count=removed)
+        return removed
+
+
+def expires_at(info: SessionInfo, days: int) -> datetime:
+    """自動で消える日時。"""
+    created = info.created_at
+    if created.tzinfo is None:
+        created = created.astimezone()
+    return created + timedelta(days=days)

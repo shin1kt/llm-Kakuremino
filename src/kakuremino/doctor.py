@@ -1,12 +1,13 @@
 """動作環境の確認（`kakuremino doctor`）。"""
 
+import os
 import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from kakuremino.config import Config, OllamaConfig
+from kakuremino.config import Config, OllamaConfig, StoreConfig
 from kakuremino.ollama_client import OLLAMA_ERRORS, RemoteHostError, list_models
 
 CHECK_TIMEOUT_SEC = 5
@@ -77,5 +78,18 @@ def check_tesseract() -> Check:
     return Check("Tesseract", Status.OK, ", ".join(OCR_LANGS))
 
 
+def check_store(cfg: StoreConfig) -> Check:
+    """対応表の保存先に書きこめるか。まだないときは、作れる場所か（いちばん近い親で調べる）。"""
+    path = cfg.session_dir
+    days = f"{cfg.auto_delete_days}日で自動削除" if cfg.auto_delete_days else "自動削除なし"
+    target = path
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    if not target.is_dir() or not os.access(target, os.W_OK | os.X_OK):
+        return Check("対応表の保存先", Status.NG, f"{path} に書きこめません")
+    note = "" if path.exists() else "（はじめて保存するときに作ります）"
+    return Check("対応表の保存先", Status.OK, f"{path}{note}・{days}")
+
+
 def run_checks(cfg: Config) -> list[Check]:
-    return [*check_ollama(cfg.ollama), check_tesseract()]
+    return [*check_ollama(cfg.ollama), check_tesseract(), check_store(cfg.store)]
