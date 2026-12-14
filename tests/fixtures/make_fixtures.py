@@ -232,14 +232,16 @@ def to_redact() -> bytes:
     return bytes(doc.tobytes())
 
 
-def scanned_text() -> bytes:
-    """1ページ目はふつうの文章、2ページ目は文字を描いた画像（スキャンをまねたもの）。"""
+def scanned_text(lines: list[str] | None = None) -> bytes:
+    """1ページ目はふつうの文章、2ページ目は文字を描いた画像（スキャンをまねたもの）。
+
+    画像に描く行は lines（省くと SCAN_LINES）。"""
     doc = pymupdf.open()
     page = doc.new_page(width=A4[0], height=A4[1])
     page.insert_text((72, 100), "1ページ目は文字のあるページです。", fontname=FONT, fontsize=11)
     src = pymupdf.open()
     paper = src.new_page(width=A4[0], height=A4[1])
-    for i, line in enumerate(SCAN_LINES):
+    for i, line in enumerate(SCAN_LINES if lines is None else lines):
         point = (SCAN_ORIGIN[0], SCAN_ORIGIN[1] + i * SCAN_STEP)
         paper.insert_text(point, line, fontname=FONT, fontsize=SCAN_SIZE)
     image = doc.new_page(width=A4[0], height=A4[1])

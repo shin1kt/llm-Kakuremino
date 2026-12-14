@@ -149,6 +149,13 @@ CASES: dict[T, tuple[list[str], list[str]]] = {
             "100 USD",
             "€20",
             "千五百円",
+            # OCR が区切りを読みまちがえた金額（#14）
+            "9.999.000円",
+            "9,999.000円",
+            "9.999,000円",
+            "2,.990円",
+            "8,.970,000円",
+            "¥9.999.000",
         ],
         [
             "100",
@@ -241,6 +248,30 @@ def test_negative(t: T, text: str) -> None:
         (T.URL, "（https://example.com/a）。", "https://example.com/a"),
         (T.URL, "see https://example.com/a.", "https://example.com/a"),
         (T.EMAIL, "連絡先はa@example.comです", "a@example.com"),
+        # OCR の表の行。数量と単価は別のまま、金額の先頭の数字まで1つにする（#14）
+        (T.AMOUNT, "LUNA 3.000 2,.990円", "2,.990円"),
+        (T.AMOUNT, "配送料 1 120,000円", "120,000円"),
+        (T.AMOUNT, "合計9.999.000円(税込)", "9.999.000円"),
+        (T.AMOUNT, "12.500円", "12.500円"),
+        (T.AMOUNT, "1,234.56円", "1,234.56円"),
+        # 番号や、並べた数字は、金額につなげない
+        (T.AMOUNT, "1. 300万円の予算", "300万円"),
+        (T.AMOUNT, "2. 500円を払う", "500円"),
+        (T.AMOUNT, "サイズは10, 100円", "100円"),
+        (T.AMOUNT, "$100, 200", "$100"),
+        # 先頭が4けた以上のものや、小数点の前に「,」があるものも、先頭から検出する
+        (T.AMOUNT, "単価12345,.990円", "12345,.990円"),
+        (T.AMOUNT, "単価1,234,.56円", "1,234,.56円"),
+        # 小数点のあとが4けた以上の金額は、小数として最後の数字まで検出する
+        (T.AMOUNT, "151.2345円", "151.2345円"),
+        (T.AMOUNT, "レートは151.2345円です", "151.2345円"),
+        (T.AMOUNT, "1.2345万円", "1.2345万円"),
+        (T.AMOUNT, "1,234.5678円", "1,234.5678円"),
+        (T.AMOUNT, "1.0000円", "1.0000円"),
+        (T.AMOUNT, "1万2.3456円", "1万2.3456円"),
+        (T.AMOUNT, "$1.5055", "$1.5055"),
+        (T.AMOUNT, "$0.0001", "$0.0001"),
+        (T.AMOUNT, "8,.970,000円", "8,.970,000円"),
     ],
 )
 def test_context(t: T, text: str, expected: str) -> None:
@@ -268,3 +299,13 @@ def test_only_selected_types() -> None:
 )
 def test_number_next_to_other_digits(text: str, number: str) -> None:
     assert any(number in s for s in found(text, T.ID))
+
+
+def test_many_dotted_numbers_do_not_hang() -> None:
+    # 「1.111」は区切りとも小数とも読めるが、ためす組み合わせが倍々に増えないこと（#14）
+    import time
+
+    text = "1.111万" * 40 + "人"
+    started = time.monotonic()
+    assert found(text, T.AMOUNT) == []
+    assert time.monotonic() - started < 1

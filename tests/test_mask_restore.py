@@ -163,7 +163,11 @@ def test_parse_number(text: str, value: int) -> None:
     assert p.value == value
 
 
-@pytest.mark.parametrize("text", ["五百万円", "007", "円", "1円2円"])
+# OCR が区切りを読みまちがえた金額（#14）は、値を読みとれないのでトークンにする
+@pytest.mark.parametrize(
+    "text",
+    ["五百万円", "007", "円", "1円2円", "9.999.000円", "2,.990円", "9,999.000円", "12.500円"],
+)
 def test_parse_number_rejects(text: str) -> None:
     assert parse_number(text) is None
 
