@@ -41,6 +41,11 @@ SCANNED_NOTICE = (
     "OCRが読みまちがえた語や読み落とした語は、画像に残っています。かならず目で確かめてください。"
 )
 IMAGE_NOTICE = "{pages}ページには画像があります。画像の中の文字は確かめていません。"
+SEARCHABLE_NOTICE = (
+    "{pages}ページは、スキャンした画像に文字の層を重ねたPDFのようです。文字の層は置き換えましたが、"
+    "画像に写っている文字は消していないことがあります。マスク済みPDFを開いて、"
+    "元の語が見えていないか、必ず確かめてください。"
+)
 UNREADABLE_NOTICE = (
     "{pages}ページは文字をほとんど読み取れませんでした。文字が図形になっていると、元の語が"
     "見た目に残ります。かならず目で確かめてください。"
@@ -199,12 +204,27 @@ def _free_part(box: BBox, direction: tuple[int, int], others: list[BBox]) -> BBo
     うしろの文字を前にずらしてしまう。ずれてきた文字にトークンを重ねないようにする。
     """
     x0, y0, x1, y1 = box
+    horizontal = direction[1] == 0
     for o in others:
         ox0, oy0, ox1, oy1 = o
         overlap_x = min(x1, ox1) - max(x0, ox0)
         overlap_y = min(y1, oy1) - max(y0, oy0)
         area = max(1e-6, (ox1 - ox0) * (oy1 - oy0))
         if overlap_x <= 0 or overlap_y <= 0 or overlap_x * overlap_y < area * 0.2:
+            continue
+        # 同じ行（文字の中心が、行の幅の中にある）の文字だけを見る。となりの行の文字は見ない
+        middle = (oy0 + oy1) / 2 if horizontal else (ox0 + ox1) / 2
+        lo, hi = (y0, y1) if horizontal else (x0, x1)
+        if not lo <= middle <= hi:
+            continue
+        # 文字の進む向きに、box の始まりより手前から始まる文字（消し残りなど）は見ない
+        ahead = {
+            (1, 0): ox0 >= x0,
+            (-1, 0): ox1 <= x1,
+            (0, 1): oy0 >= y0,
+            (0, -1): oy1 <= y1,
+        }.get(direction, True)
+        if not ahead:
             continue
         if direction == (1, 0):
             x1 = max(x0, min(x1, ox0))
@@ -426,6 +446,12 @@ def mask_bytes(
         for i, page in enumerate(read.content.pages)
         if not page.ocr and extract.unreadable(page, config)
     ]
+    # 画像がページの大半をおおう、文字のあるページ（スキャンに文字の層を重ねたPDF）
+    searchable = [
+        i
+        for i, page in enumerate(read.content.pages)
+        if not page.ocr and page.image_ratio >= extract.SCAN_IMAGE_RATIO
+    ]
     # PyMuPDF は、別々の文書でも複数のスレッドから同時に使えない
     with LOCK:
         try:
@@ -444,8 +470,10 @@ def mask_bytes(
     notices = []
     if read.ocr_lines:
         notices.append(SCANNED_NOTICE.format(pages=_pages(sorted(read.ocr_lines))))
-    if images:
-        notices.append(IMAGE_NOTICE.format(pages=_pages(images)))
+    if searchable:
+        notices.append(SEARCHABLE_NOTICE.format(pages=_pages(searchable)))
+    if others := [i for i in images if i not in searchable]:
+        notices.append(IMAGE_NOTICE.format(pages=_pages(others)))
     if unreadable:
         notices.append(UNREADABLE_NOTICE.format(pages=_pages(unreadable)))
     if small:

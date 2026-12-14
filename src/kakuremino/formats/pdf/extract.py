@@ -351,7 +351,10 @@ def ocr_page(page: Page, lines: list[OcrLine]) -> Page:
             if box
             else (0.0, float(i), page.width, float(i + 1))
         )
-        blocks.setdefault(line.block, []).append(Line(" ".join(line.text.split()), bbox))
+        # 縦に長い行は縦書き（jpn_vert で読んだ行）。右の行から読む順にするため
+        vertical = box is not None and (box[3] - box[1]) > (box[2] - box[0]) * 1.5
+        text = " ".join(line.text.split())
+        blocks.setdefault(line.block, []).append(Line(text, bbox, vertical))
     return dataclasses.replace(
         page, blocks=[*page.blocks, *(Block(ls) for ls in blocks.values())], ocr=True
     )

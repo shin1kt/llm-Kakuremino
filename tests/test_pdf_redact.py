@@ -422,3 +422,37 @@ def test_nested_alt_next_to_a_font_is_removed() -> None:
     doc.update_stream(xref, b"/Span /MC0 BDC " + doc.xref_stream(xref) + b" EMC")
     masked = redact.mask_bytes(bytes(doc.tobytes()), names, PdfConfig(), None).data
     assert b"SECRETNAME" not in _raw(masked)
+
+
+# --- 4周目のレビューの指摘
+
+
+def test_vertical_ocr_lines_are_vertical() -> None:
+    from kakuremino.formats.pdf import extract
+    from kakuremino.formats.pdf.backend import Page
+
+    tall = OcrLine("縦の行", [(10.0, 0.0, 40.0, 30.0), (10.0, 30.0, 40.0, 60.0), (10, 60, 40, 90)])
+    wide = OcrLine("横の行", [(0.0, 0.0, 30.0, 30.0), (30.0, 0.0, 60.0, 30.0), (60, 0, 90, 30)])
+    page = extract.ocr_page(Page(width=595, height=842, blocks=[]), [tall, wide])
+    assert [ln.vertical for b in page.blocks for ln in b.lines] == [True, False]
+
+
+def test_free_part_ignores_the_next_line_and_leftovers() -> None:
+    box = (100.0, 100.0, 160.0, 112.0)
+    above = (90.0, 92.0, 102.0, 104.0)  # となりの行の文字（重なりが2割をこえる）
+    before = (95.0, 100.0, 105.0, 112.0)  # 手前から始まる文字
+    after = (130.0, 100.0, 142.0, 112.0)  # 前にずれてきた文字
+    assert redact._free_part(box, (1, 0), [above, before]) == box
+    assert redact._free_part(box, (1, 0), [above, before, after]) == (100, 100, 130, 112)
+
+
+def test_searchable_scans_get_their_own_notice() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), 0)
+    pix.clear_with(255)
+    page.insert_image(page.rect, pixmap=pix)
+    page.insert_text((72, 100), f"{fx.REDACT_NAME}の件です。" * 3, fontname=fx.FONT)
+    masked = redact.mask_bytes(bytes(doc.tobytes()), MAPPINGS, PdfConfig(), None)
+    assert any("文字の層を重ねたPDF" in n for n in masked.notices)
+    assert not any("画像の中の文字" in n for n in masked.notices)
