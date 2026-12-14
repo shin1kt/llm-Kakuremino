@@ -1,0 +1,201 @@
+"""複数のファイルをまとめてマスクする（bundle）。"""
+
+import io
+import zipfile
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+from typer.testing import CliRunner
+
+from kakuremino import bundle
+from kakuremino.cli import app
+from kakuremino.formats.base import ExtractedDoc
+from kakuremino.formats.office import extract_bytes as office_text
+from kakuremino.models import EntityType, Source, Span
+from tests.fixtures import make_office
+from tests.test_ui import DOCX, at, click  # noqa: F401  (at はフィクスチャ)
+
+runner = CliRunner()
+
+
+def _part(name: str, text: str, data: bytes | None = None) -> bundle.Part:
+    return bundle.Part(name, ExtractedDoc(text, notices=[f"{name}の注意"]), data)
+
+
+def test_single_file_is_unchanged() -> None:
+    one = bundle.combine([_part("a.md", "本文\n")])
+    assert one.text == "本文\n"
+    assert one.notices == ["a.mdの注意"]
+    assert one.label == "a.md"
+    assert bundle.masked_names("本文", 1) == []
+
+
+def test_files_are_joined_with_headings() -> None:
+    joined = bundle.combine([_part("a.md", "一つめ\n"), _part("b  c.docx", "二つめ")])
+    assert joined.text == "## ファイル1：a.md\n\n一つめ\n\n## ファイル2：b c.docx\n\n二つめ\n"
+    assert joined.notices == ["a.md：a.mdの注意", "b  c.docx：b  c.docxの注意"]
+    assert joined.label.startswith("2つのファイル")
+    assert [joined.text[s:e] for s, e in bundle.locked_ranges(joined.text)] == [
+        "## ファイル1：",
+        "## ファイル2：",
+    ]
+
+
+def test_spans_on_headings_are_dropped() -> None:
+    text = "## ファイル1：山田商店.md\n\nファイル1の本文"
+    locked = bundle.locked_ranges(text)
+    spans = [
+        Span(start=3, end=8, text="ファイル1", type=EntityType.ID, source=Source.REGEX),
+        Span(start=9, end=13, text="山田商店", type=EntityType.ORG, source=Source.DICTIONARY),
+    ]
+    assert [s.text for s in bundle.unlocked(spans, locked)] == ["山田商店"]
+
+
+def test_masked_names_and_download_names() -> None:
+    masked = "## ファイル1：[ORG_001]の見積.pdf\n\n本文\n\n## ファイル2：\n\n本文"
+    assert bundle.masked_names(masked, 2) == ["[ORG_001]の見積.pdf", "ファイル2"]
+    assert bundle.masked_names("書きかえた文章", 2) == ["ファイル1", "ファイル2"]
+    assert bundle.download_name(1, "[ORG_001]の見積.pdf", ".pdf") == "masked_1_[ORG_001]の見積.pdf"
+    assert bundle.download_name(2, "a/b:c", ".docx") == "masked_2_a_b_c.docx"
+    assert bundle.download_name(3, " . ", ".pdf") == "masked_3_ファイル3.pdf"
+
+
+# --- 画面
+
+
+def test_ui_masks_several_files_with_one_table(at: AppTest) -> None:  # noqa: F811
+    first = make_office.docx_paragraphs("山田商店の資料", "連絡先 sato@example.com")
+    second = make_office.docx_paragraphs("山田商店へ送る", "担当 sato@example.com")
+    at.file_uploader[0].set_value(
+        [
+            ("山田商店_資料.docx", first, DOCX),
+            ("メモ.md", "山田商店に電話する".encode(), "text/markdown"),
+            ("送り状.docx", second, DOCX),
+        ]
+    ).run()
+    text = at.text_area(key="input_text").value or ""
+    assert text.startswith("## ファイル1：山田商店_資料.docx")
+    assert "## ファイル3：送り状.docx" in text
+    assert any("3つのファイル" in c.value for c in at.caption)
+    click(at, "かくす言葉をさがす")
+    click(at, "ミノをかぶせる")
+    ms = at.session_state.mask_state
+    assert ms.sources == ["山田商店_資料.docx", "メモ.md", "送り状.docx"]
+    assert ms.session.source_files == ms.sources
+    assert [j.number for j in ms.files] == [1, 3]
+    assert [j.out_name for j in ms.files] == [
+        "masked_1_[ORG_001]_資料.docx",
+        "masked_3_送り状.docx",
+    ]
+    for job in ms.files:
+        body = office_text("m.docx", job.masked.data).text
+        assert "山田商店" not in body and "[ORG_001]" in body and "[EMAIL_001]" in body
+    assert "## ファイル1：[ORG_001]_資料.docx" in ms.result.text
+    zipped = next(b for b in at.get("download_button") if "まとめて" in b.proto.label)
+    assert zipped
+    names = [b.proto.label for b in at.get("download_button")]
+    assert sum("マスク済みファイル（.docx）" in n for n in names) == 2
+
+
+def test_ui_skips_unreadable_files(at: AppTest) -> None:  # noqa: F811
+    at.file_uploader[0].set_value(
+        [
+            ("a.md", "山田商店".encode(), "text/markdown"),
+            ("b.pdf", b"%PDF broken", "application/pdf"),
+        ]
+    ).run()
+    assert any("b.pdf：" in e.value for e in at.error)
+    assert at.text_area(key="input_text").value == "山田商店"  # 読めたのは1つだけ
+
+
+def test_zip_contains_files_and_text() -> None:
+    from kakuremino.formats.base import MaskedFile
+    from kakuremino.ui import mask_tab, state
+
+    jobs = [
+        state.FileJob("a.docx", b"", 1, "", "masked_1_a.docx", MaskedFile(b"A", [])),
+        state.FileJob("b.pdf", b"", 2, "", "masked_2_b.pdf", MaskedFile(b"B", [])),
+    ]
+    with zipfile.ZipFile(io.BytesIO(mask_tab._zip(jobs, "テキスト"))) as z:
+        assert sorted(z.namelist()) == ["masked.md", "masked_1_a.docx", "masked_2_b.pdf"]
+        assert z.read("masked.md").decode() == "テキスト"
+
+
+# --- CLI
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Path:
+    (tmp_path / "c.toml").write_text(
+        f'[store]\nsession_dir = "{tmp_path}/s"\n'
+        f'[detect]\ndictionary_csv = "{tmp_path}/d.csv"\nexclude_csv = "{tmp_path}/x.csv"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "d.csv").write_text("山田商店,ORG\n", encoding="utf-8")
+    (tmp_path / "山田商店_資料.docx").write_bytes(
+        make_office.docx_paragraphs("山田商店の資料", "sato@example.com")
+    )
+    (tmp_path / "メモ.md").write_text("山田商店に sato@example.com で連絡", encoding="utf-8")
+    return tmp_path
+
+
+def _mask(work: Path, *args: str) -> str:
+    result = runner.invoke(
+        app,
+        [
+            *["mask", *args, "--out", str(work / "out.md"), "--session-pass-env", "KP"],
+            *["--no-llm", "--yes", "--config", str(work / "c.toml")],
+        ],
+        env={"KP": "pw"},
+    )
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def test_cli_masks_several_files(work: Path) -> None:
+    docx, md = str(work / "山田商店_資料.docx"), str(work / "メモ.md")
+    output = _mask(work, docx, md, "--file-out-dir", str(work / "o"))
+    text = (work / "out.md").read_text(encoding="utf-8")
+    assert "## ファイル1：[ORG_001]_資料.docx" in text and "## ファイル2：メモ.md" in text
+    assert "山田商店" not in text and text.count("[EMAIL_001]") == 2
+    assert [p.name for p in (work / "o").iterdir()] == ["masked_1_[ORG_001]_資料.docx"]
+    body = office_text("m.docx", (work / "o" / "masked_1_[ORG_001]_資料.docx").read_bytes()).text
+    assert "[ORG_001]の資料" in body
+    assert "マスク済みファイル:" in output
+
+
+def test_cli_single_file_with_dir(work: Path) -> None:
+    _mask(work, str(work / "山田商店_資料.docx"), "--file-out-dir", str(work / "o"))
+    assert [p.name for p in (work / "o").iterdir()] == ["masked.docx"]
+    assert "## ファイル" not in (work / "out.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--file-out", "x.docx"], "--file-out-dir を使って"),
+        (["--file-out", "x.docx", "--file-out-dir", "o"], "どちらか1つ"),
+    ],
+)
+def test_cli_file_out_options(work: Path, extra: list[str], message: str) -> None:
+    result = runner.invoke(
+        app,
+        [
+            *["mask", str(work / "山田商店_資料.docx"), str(work / "メモ.md"), "--out", "o.md"],
+            *[*extra, "--config", str(work / "c.toml")],
+        ],
+    )
+    assert result.exit_code == 2
+    assert message in result.output
+
+
+def test_cli_dir_needs_a_maskable_file(work: Path) -> None:
+    result = runner.invoke(
+        app,
+        [
+            *["mask", str(work / "メモ.md"), "--out", "o.md", "--file-out-dir", "o"],
+            *["--config", str(work / "c.toml")],
+        ],
+    )
+    assert result.exit_code == 2

@@ -11,6 +11,7 @@ import typer
 from pydantic import ValidationError
 
 from kakuremino import workflow
+from kakuremino.bundle import Part, combine, download_name, locked_ranges, masked_names, unlocked
 from kakuremino.config import Config, ConfigError, MaskConfig, load_config
 from kakuremino.detect import detect_all
 from kakuremino.detect.dictionary import load_dictionary, load_excludes
@@ -213,10 +214,12 @@ def _read_disabled(path: Path) -> set[str]:
 
 @app.command()
 def mask(
-    input_file: Annotated[
-        Path,
+    input_files: Annotated[
+        list[Path],
         typer.Argument(
-            metavar="INPUT", help="元の資料（.txt / .md / .pdf / .docx / .xlsx / .pptx）"
+            metavar="INPUT...",
+            help="元の資料（.txt / .md / .pdf / .docx / .xlsx / .pptx）。いくつでも。"
+            "複数なら、同じ語にはどのファイルでも同じトークンを付け、対応表を1つにする",
         ),
     ],
     out: Annotated[Path, typer.Option(help="マスク済みテキストの出力先")],
@@ -225,7 +228,16 @@ def mask(
         typer.Option(
             "--file-out",
             "--pdf-out",
-            help="マスク済みファイル（.pdf / .docx / .xlsx / .pptx。入力と同じ形式）の出力先",
+            help="マスク済みファイル（.pdf / .docx / .xlsx / .pptx。入力と同じ形式）の出力先。"
+            "資料が1つのときだけ",
+        ),
+    ] = None,
+    file_out_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--file-out-dir",
+            help="マスク済みファイル（PDF・Office の資料ごと）を書き出すフォルダ。"
+            "ファイル名は masked_1_（マスクした名前） になる",
         ),
     ] = None,
     dump_detections: Annotated[
@@ -249,19 +261,31 @@ def mask(
             cfg.mask = MaskConfig.model_validate({**cfg.mask.model_dump(), "numbers_mode": numbers})
         except ValidationError:
             _fail("--numbers は token / scale / magnitude / keep のどれかです", 2)
+    if file_out and file_out_dir:
+        _fail("--file-out と --file-out-dir は、どちらか1つにしてください", 2)
+    if file_out and len(input_files) > 1:
+        _fail("資料が複数のときは、--file-out ではなく --file-out-dir を使ってください", 2)
     if file_out and (
-        not can_mask_file(input_file.name) or file_out.suffix.lower() != input_file.suffix.lower()
+        not can_mask_file(input_files[0].name)
+        or file_out.suffix.lower() != input_files[0].suffix.lower()
     ):
         listed = " / ".join(sorted(FILE_SUFFIXES))
         _fail(f"--file-out は、{listed} の資料と同じ形式で指定してください", 2)
-    paths = [p.resolve() for p in (input_file, out, dump_detections, file_out) if p]
+    if file_out_dir and not any(can_mask_file(p.name) for p in input_files):
+        listed = " / ".join(sorted(FILE_SUFFIXES))
+        _fail(f"--file-out-dir は、{listed} の資料があるときに使ってください", 2)
+    paths = [p.resolve() for p in (*input_files, out, dump_detections, file_out) if p]
     if len(set(paths)) < len(paths):
-        _fail("出力先がほかのファイルと同じです", 2)
-    data = _read_bytes(input_file)
-    ocr = _ocr(input_file, cfg)
-    doc = _read_document(input_file, data, cfg, ocr)
-    text = doc.text
-    for notice in doc.notices:
+        _fail("同じファイルが2回指定されているか、出力先がほかのファイルと同じです", 2)
+    parts, ocrs = [], []
+    for path in input_files:
+        data = _read_bytes(path)
+        ocrs.append(_ocr(path, cfg))
+        doc = _read_document(path, data, cfg, ocrs[-1])
+        parts.append(Part(path.name, doc, data if can_mask_file(path.name) else None))
+    combined = combine(parts)
+    text = combined.text
+    for notice in combined.notices:
         typer.secho(f"注意: {notice}", fg=typer.colors.YELLOW, err=True)
     password = _password(session_pass_env, confirm=True)
 
@@ -283,7 +307,7 @@ def mask(
     if detection.warnings and yes:
         _fail("検出が不完全なため中止しました。--yes を外すか、--no-llm を付けてください")
 
-    spans = maskable(detection.spans, cfg.mask)
+    spans = maskable(unlocked(detection.spans, locked_ranges(text)), cfg.mask)
     result = review(text, spans, set())
     for c in result.candidates:
         typer.echo(
@@ -316,17 +340,32 @@ def mask(
     if leaks := find_leaks(masked.text, masked.mappings):
         tokens = "、".join(m.token for m in leaks)
         _fail(f"もれチェックに失敗しました。元の語が本文に残っています: {tokens}")
-    masked_file = None
-    if file_out:
-        try:
-            masked_file = mask_file(input_file.name, data, masked.mappings, cfg.pdf, ocr, text)
-        except FormatError as e:
-            _fail(f"マスク済みファイルを作れませんでした: {e}")
-        for notice in masked_file.notices:
-            typer.secho(f"注意: {notice}", fg=typer.colors.YELLOW, err=True)
+    files: list[tuple[Path, bytes]] = []
+    if file_out or file_out_dir:
+        names = masked_names(masked.text, len(parts))
+        for number, part in enumerate(parts, start=1):
+            if part.data is None:
+                continue
+            suffix = Path(part.name).suffix.lower()
+            if file_out:
+                target = file_out
+            else:
+                assert file_out_dir is not None
+                name = download_name(number, names[number - 1], suffix) if names else ""
+                target = file_out_dir / (name or f"masked{suffix}")
+            try:
+                made = mask_file(
+                    part.name, part.data, masked.mappings, cfg.pdf, ocrs[number - 1], part.doc.text
+                )
+            except FormatError as e:
+                _fail(f"マスク済みファイルを作れませんでした: {part.name}（{e}）")
+            for notice in made.notices:
+                label = f"{part.name}：" if len(parts) > 1 else ""
+                typer.secho(f"注意: {label}{notice}", fg=typer.colors.YELLOW, err=True)
+            files.append((target, made.data))
 
     # 対応表がないと元に戻せないので、先に保存する
-    session = workflow.make_session(masked, cfg, [input_file.name])
+    session = workflow.make_session(masked, cfg, [p.name for p in parts])
     store = _store(cfg)
     try:
         store.save(session, password)
@@ -335,9 +374,9 @@ def mask(
     header = instruction(cfg.mask) if cfg.mask.add_instruction_header else ""
     _write(out, (header + masked.text).encode())
     typer.echo(f"{len(masked.mappings)}種類の語にミノをかぶせました: {out}")
-    if file_out and masked_file:
-        _write(file_out, masked_file.data)
-        typer.echo(f"マスク済みファイル: {file_out}")
+    for target, data in files:
+        _write(target, data)
+        typer.echo(f"マスク済みファイル: {target}")
     typer.echo(f"セッションID: {session.session_id}")
 
 

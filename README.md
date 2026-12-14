@@ -74,6 +74,7 @@ uv run kakuremino ui       # 画面を起動する（http://127.0.0.1:8501）
 ```
 
 1. **マスク**：資料を貼り付けるか、ファイル（.txt / .md / .pdf / .docx / .xlsx / .pptx）を読みこんで「かくす言葉をさがす」→ 結果を確かめて「ミノをかぶせる」→ コピーしてクラウドAIへ（PDF・Office ファイルは、マスク済みファイルもダウンロードできます）
+   - ファイルはいくつでも、まとめて読みこめます。ファイルごとに見出し（`## ファイル1：名前`）を付けて1つの文章にし、同じ語にはどのファイルでも同じトークンを付けます。対応表も1つです。マスク済みファイルは、ファイルごとか zip でまとめてダウンロードできます（ファイル名は `masked_1_（マスクした名前）`）。
 2. **対応表をしまう**：合言葉を決めて保存する（忘れると元に戻せません）
 3. **復元**：AIの返事を貼り付けるか、ファイル（.txt / .md / .docx / .xlsx / .pptx）を読みこんで「ミノを脱がせる」
 4. **セッション**：しまってある対応表の一覧・削除
@@ -84,6 +85,7 @@ uv run kakuremino ui       # 画面を起動する（http://127.0.0.1:8501）
 uv run kakuremino mask input.md --out masked.md
 uv run kakuremino mask input.pdf --out masked.md --file-out masked.pdf   # マスク済みPDFも出す
 uv run kakuremino mask input.docx --out masked.md --file-out masked.docx   # 書式を保ったファイルも出す
+uv run kakuremino mask a.docx b.pdf c.md --out masked.md --file-out-dir masked/   # まとめてマスク（対応表は1つ）
 uv run kakuremino restore reply.md --session <セッションID> --out restored.md
 uv run kakuremino restore reply.xlsx --session <セッションID> --out restored.xlsx
 uv run kakuremino sessions list

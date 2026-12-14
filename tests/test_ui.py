@@ -194,7 +194,7 @@ def test_docx_upload_gives_masked_file_and_restores_it(at: AppTest) -> None:
     click(at, "ミノをかぶせる")
     buttons = [b for b in at.get("download_button") if "マスク済みファイル" in b.proto.label]
     assert buttons
-    masked = at.session_state.mask_state.masked_file.data
+    masked = at.session_state.mask_state.files[0].masked.data
     assert "山田商店" not in extract_bytes("m.docx", masked).text
 
     click(at, "保存せずにつぎへ")
@@ -235,7 +235,7 @@ def test_edited_upload_gives_no_masked_file(at: AppTest) -> None:
     assert any("マスク済みファイルは作りません" in c.value for c in at.caption)
     click(at, "かくす言葉をさがす")
     click(at, "ミノをかぶせる")
-    assert at.session_state.mask_state.masked_file is None
+    assert at.session_state.mask_state.files == []
     assert not [b for b in at.get("download_button") if "マスク済みファイル" in b.proto.label]
 
 
@@ -248,5 +248,5 @@ def test_pdf_upload_gives_masked_pdf(at: AppTest, tmp_path: Path) -> None:
     click(at, "かくす言葉をさがす")
     click(at, "ミノをかぶせる")
     assert any("マスク済みファイル（.pdf）" in b.proto.label for b in at.get("download_button"))
-    masked = at.session_state.mask_state.masked_file.data
+    masked = at.session_state.mask_state.files[0].masked.data
     assert make_fixtures.REDACT_NAME not in extract_bytes(masked, PdfConfig()).text
