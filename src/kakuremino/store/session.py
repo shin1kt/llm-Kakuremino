@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, ValidationError
 
 from kakuremino import log
 from kakuremino.files import write_private
@@ -26,12 +26,6 @@ class SessionInfo(BaseModel):
     created_at: datetime
     count: int
     memo: str = ""
-
-    @field_validator("created_at")
-    @classmethod
-    def _aware(cls, value: datetime) -> datetime:
-        """時差のない日時は、このPCの時差とみなす（新しい・古い順に並べられるように）。"""
-        return value if value.tzinfo is not None else value.astimezone()
 
 
 class _File(BaseModel):
@@ -108,7 +102,7 @@ class SessionStore:
                     infos.append(info)
             except SessionError:
                 continue
-        return sorted(infos, key=lambda i: i.created_at, reverse=True)
+        return sorted(infos, key=lambda i: _aware(i.created_at), reverse=True)
 
     def delete(self, session_id: str) -> None:
         try:
@@ -133,7 +127,7 @@ class SessionStore:
                 continue
             try:
                 self._path(info.session_id).unlink()
-            except FileNotFoundError:
+            except OSError:  # 消せないファイルは飛ばして、ほかを消す
                 continue
             removed += 1
         if removed:
@@ -149,9 +143,17 @@ def _is_uuid(value: str) -> bool:
     return True
 
 
+def _aware(value: datetime) -> datetime:
+    """時差のない日時は、このPCの時差とみなす（並べたり比べたりするときだけ）。
+
+    SessionInfo の値そのものは書きかえない。暗号の検証（AAD）に、保存したときのまま使うため。"""
+    return value if value.tzinfo is not None else value.astimezone()
+
+
 def expires_at(info: SessionInfo, days: int) -> datetime:
     """自動で消える日時。遠い先で日時の範囲をこえるときは、いちばん遠い日時にする。"""
+    created = _aware(info.created_at)
     try:
-        return info.created_at + timedelta(days=days)
+        return created + timedelta(days=days)
     except OverflowError:
-        return datetime.max.replace(tzinfo=info.created_at.tzinfo)
+        return datetime.max.replace(tzinfo=created.tzinfo)

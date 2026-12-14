@@ -252,3 +252,42 @@ def test_far_expiry_does_not_overflow(tmp_path: Path) -> None:
     assert store.purge(36500) == 0
     with pytest.raises(ValueError):
         StoreConfig(auto_delete_days=36501)
+
+
+# --- 2周目のレビューの指摘
+
+
+def test_naive_dated_session_can_still_be_opened(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    session = new_session(MAPPINGS, [], {}).model_copy(update={"created_at": "2020-01-01T00:00:00"})
+    store.save(session, "合言葉")
+    assert store.load(session.session_id, "合言葉").mappings == MAPPINGS
+
+
+def test_purge_skips_files_it_cannot_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now().astimezone()
+    store = SessionStore(tmp_path)
+    ids = [_saved(store, 40 + i, now) for i in range(3)]
+    stuck = tmp_path / f"{ids[1]}.kmino"
+    original = Path.unlink
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == stuck:
+            raise PermissionError("消せない")
+        original(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert store.purge(30, now) == 2
+    assert [i.session_id for i in store.list()] == [ids[1]]
+
+
+def test_store_check_with_unreadable_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(self: Path, **_: object) -> bool:
+        raise PermissionError("見られない")
+
+    monkeypatch.setattr(Path, "exists", denied)
+    assert check_store(StoreConfig(session_dir=tmp_path / "s")).status is Status.NG

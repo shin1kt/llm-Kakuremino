@@ -82,12 +82,17 @@ def check_store(cfg: StoreConfig) -> Check:
     """対応表の保存先に書きこめるか。まだないときは、作れる場所か（いちばん近い親で調べる）。"""
     path = cfg.session_dir
     days = f"{cfg.auto_delete_days}日で自動削除" if cfg.auto_delete_days else "自動削除なし"
-    target = path
-    while not target.exists() and target != target.parent:
-        target = target.parent
-    if not target.is_dir() or not os.access(target, os.W_OK | os.X_OK):
+    try:
+        target = path
+        while not target.exists() and target != target.parent:
+            target = target.parent
+        writable = target.is_dir() and os.access(target, os.W_OK | os.X_OK)
+        exists = path.exists()
+    except OSError:  # 中を見られないフォルダ（Python 3.11 では exists() が例外になる）
+        writable = exists = False
+    if not writable:
         return Check("対応表の保存先", Status.NG, f"{path} に書きこめません")
-    note = "" if path.exists() else "（はじめて保存するときに作ります）"
+    note = "" if exists else "（はじめて保存するときに作ります）"
     return Check("対応表の保存先", Status.OK, f"{path}{note}・{days}")
 
 
