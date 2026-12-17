@@ -8,6 +8,8 @@
 - 通信先は手元の Ollama だけ
 - 復元は対応表による文字列置換（LLMは使わない）
 
+どんなアプリかは、画面つきの [アプリの説明](readme-screenshot.md) を見てください。
+
 設計の詳細は [実装計画書](docs/Kakuremino_実装計画.md)、画面モックは [docs/mockups](docs/mockups) を参照してください。
 
 ## セットアップ
