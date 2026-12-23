@@ -6,7 +6,7 @@
    （重なった画像のピクセルも白くする）。
 3. 白くした場所に、トークンを黒字で書く。長いトークンは字を小さくして収める。
 4. スキャンしたページは、OCR の文字の位置を使って画像を白く塗り、画像だけのページに作りなおす
-   （元の画像は残さない）。
+   （元の画像は残さない）。スキャンした画像に文字の層を重ねたページも、同じように作りなおす。
 5. 本文以外の情報を消し（sanitize）、消したオブジェクトが残らないように保存する。
 6. 保存したPDFを読みなおして、元の語が残っていないか確かめる。残っていれば LeakError。
 """
@@ -41,10 +41,15 @@ SCANNED_NOTICE = (
     "OCRが読みまちがえた語や読み落とした語は、画像に残っています。かならず目で確かめてください。"
 )
 IMAGE_NOTICE = "{pages}ページには画像があります。画像の中の文字は確かめていません。"
+LARGE_IMAGE_NOTICE = (
+    "{pages}ページは、画像がページの大半をおおっています。文字は置き換えましたが、画像に写っている"
+    "文字は消していません。スキャンした画像に文字の層を重ねたPDFなら、元の語が画像に残って"
+    "いることがあります。マスク済みPDFを開いて、必ず確かめてください。"
+)
 SEARCHABLE_NOTICE = (
-    "{pages}ページは、スキャンした画像に文字の層を重ねたPDFのようです。文字の層は置き換えましたが、"
-    "画像に写っている文字は消していないことがあります。マスク済みPDFを開いて、"
-    "元の語が見えていないか、必ず確かめてください。"
+    "{pages}ページは、スキャンした画像に文字の層を重ねたPDFのようです。文字の層とOCRで見つけた"
+    "語の場所を白く塗り、画像だけのページに作りなおしました。OCRが読みまちがえた語や、"
+    "文字の層の位置がずれている語は、画像に残っていることがあります。かならず目で確かめてください。"
 )
 UNREADABLE_NOTICE = (
     "{pages}ページは文字をほとんど読み取れませんでした。文字が図形になっていると、元の語が"
@@ -57,6 +62,14 @@ NO_OCR = "スキャンしたページがあり、OCRを使えないため、マ�
 NO_LOCATION = (
     "スキャンしたページがあり、文字の位置の分からないOCR（ビジョンモデル）で読み取ったため、"
     "マスク済みPDFは作れません。設定の pdf.ocr_engine を tesseract にしてください。"
+)
+NO_OCR_LAYER = (
+    "スキャンした画像に文字の層を重ねたページがあり、OCRを使えないため、マスク済みPDFは"
+    "作れません（{reason}）。画像に写った元の語を消せないためです。"
+)
+NO_LOCATION_LAYER = (
+    "スキャンした画像に文字の層を重ねたページがあり、文字の位置の分からないOCR（ビジョンモデル）"
+    "では、マスク済みPDFは作れません。設定の pdf.ocr_engine を tesseract にしてください。"
 )
 CHANGED = (
     "読みこんだときと、いまの読み取り結果がちがうため（OCR の結果が変わったなど）、"
@@ -374,9 +387,11 @@ def _redact_scanned_page(
 ) -> int:
     """スキャンしたページ。OCR の文字の位置で画像を白く塗り、画像だけのページに作りなおす。
 
-    元の語がなくても作りなおす（見えない文字の層などを残さないため）。"""
+    ページにもともとある文字（見えない文字の層）の元の語の場所も塗る。元の語がなくても
+    作りなおす（見えない文字の層などを残さないため）。"""
     page = doc[index]
-    pix = page.get_pixmap(dpi=OCR_DPI)
+    # 注釈・フォームは描かない（OCR した画像と同じにする。中身はサニタイズで消す）
+    pix = page.get_pixmap(dpi=OCR_DPI, annots=False)
     gray = _Gray.of(pix)
     # 行ごとの文字の、ページ全体の文字の中での位置
     offsets, pos = [], 0
@@ -394,11 +409,13 @@ def _redact_scanned_page(
         if boxes:
             vertical = all((b[3] - b[1]) > (b[2] - b[0]) * 1.5 for b in boxes)
             marks.append(_Mark(boxes, (0, 1) if vertical else (1, 0), m.token))
-    marks += _native_boxes(page, mappings)
-    for mark in marks:
+    native = _native_boxes(page, mappings)
+    for mark in marks + native:
         for x0, y0, x1, y1 in mark.boxes:
             irect = pymupdf.IRect(x0 - OCR_PAD, y0 - OCR_PAD, x1 + OCR_PAD, y1 + OCR_PAD)
             pix.set_rect(irect & pix.irect, (255,) * pix.n)
+    # 文字の層の語が、OCR で見つけた同じ語と重なるときは、トークンを1回だけ書く
+    marks += [n for n in native if not any(_same_place(n, o) for o in marks)]
     width, height = page.rect.width, page.rect.height
     new = doc.new_page(pno=index, width=width, height=height)
     new.insert_image(new.rect, stream=pix.tobytes("jpeg", jpg_quality=JPEG_QUALITY))
@@ -410,6 +427,15 @@ def _redact_scanned_page(
         small += draw_token(new, box, mark.direction, mark.token, min_size)
     doc.delete_page(index + 1)
     return small
+
+
+def _same_place(a: _Mark, b: _Mark) -> bool:
+    """同じトークンで、範囲が重なるか。"""
+    return a.token == b.token and any(
+        x[0] < y[2] and y[0] < x[2] and x[1] < y[3] and y[1] < x[3]
+        for x in a.boxes
+        for y in b.boxes
+    )
 
 
 def _pages(numbers: list[int]) -> str:
@@ -441,44 +467,70 @@ def mask_bytes(
         now = extract.to_document(read.content, config).text
         if _plain_text(now) != _plain_text(source_text):
             raise FormatError(CHANGED)
+    # 画像がページの大半をおおう、文字のあるページ（スキャンに文字の層を重ねたPDF）。
+    # 検出には文字の層を使い（読み取りの結果は変えない）、ここで OCR して画像の語の場所を知る
+    searchable = extract.searchable_pages(read.content, config)
+    layer_lines: dict[int, list[OcrLine]] = {}
+    if searchable:
+        if ocr is None or ocr.engine is None:
+            raise FormatError(
+                NO_OCR_LAYER.format(reason=ocr.reason if ocr else "OCR を使っていません")
+            )
+        if not ocr.engine.locates:
+            raise FormatError(NO_LOCATION_LAYER)
+        layer_lines, reason = extract.ocr_pages(data, searchable, ocr.engine)
+        if reason:
+            raise FormatError(NO_OCR_LAYER.format(reason=reason))
     unreadable = [
         i
         for i, page in enumerate(read.content.pages)
         if not page.ocr and extract.unreadable(page, config)
     ]
-    # 画像がページの大半をおおう、文字のあるページ（スキャンに文字の層を重ねたPDF）
-    searchable = [
-        i
-        for i, page in enumerate(read.content.pages)
-        if not page.ocr and page.image_ratio >= extract.SCAN_IMAGE_RATIO
-    ]
     # PyMuPDF は、別々の文書でも複数のスレッドから同時に使えない
     with LOCK:
         try:
-            out, small, images, leftover = _mask(data, mappings, config, read.ocr_lines)
+            done = _mask(data, mappings, config, read.ocr_lines, layer_lines)
         except FormatError:
             raise
         except Exception as e:
             raise FormatError(BROKEN) from e
-    if leftover:
-        raise LeakError(leftover, ["PDFの中の文字列"])
+    out, small, images = done.data, done.small, done.images
+    if done.leftover:
+        raise LeakError(done.leftover, ["PDFの中の文字列"])
 
-    # 保存したPDFを読みなおして、元の語が残っていないか確かめる（§8.3 の8・§9.3）
-    check = extract.extract_bytes(out, config)
+    # 保存したPDFを読みなおして、元の語が残っていないか確かめる（§8.3 の8・§9.3）。
+    # 文字の層を重ねたページは、文字の層だけを置き換えたものを調べる
+    # （文字の層で見つけられなかった語は、画像の同じ場所を塗っていないため）
+    check = extract.extract_bytes(done.check or out, config)
     if leaks := find_leaks(check.text, mappings):
         raise LeakError([m.token for m in leaks], hint=LEAK_HINT)
+    # 画像がページの大半をおおうが、文字の層を重ねたページとはみなさなかった文字のページ
+    # （インライン画像は images に入らないので、画像の割合だけで決める）
+    large = [
+        i
+        for i, page in enumerate(read.content.pages)
+        if not page.ocr and i not in searchable and page.image_ratio >= extract.SCAN_IMAGE_RATIO
+    ]
     notices = []
     if read.ocr_lines:
         notices.append(SCANNED_NOTICE.format(pages=_pages(sorted(read.ocr_lines))))
     if searchable:
         notices.append(SEARCHABLE_NOTICE.format(pages=_pages(searchable)))
-    if others := [i for i in images if i not in searchable]:
+    if large:
+        notices.append(LARGE_IMAGE_NOTICE.format(pages=_pages(large)))
+    if others := [i for i in images if i not in large]:
         notices.append(IMAGE_NOTICE.format(pages=_pages(others)))
     if unreadable:
         notices.append(UNREADABLE_NOTICE.format(pages=_pages(unreadable)))
     if small:
         notices.append(SMALL_NOTICE.format(n=small))
-    log.event("pdf_mask", pages=len(read.content.pages), scanned=len(read.ocr_lines), small=small)
+    log.event(
+        "pdf_mask",
+        pages=len(read.content.pages),
+        scanned=len(read.ocr_lines),
+        searchable=len(searchable),
+        small=small,
+    )
     return MaskedFile(out, notices)
 
 
@@ -486,34 +538,63 @@ def _plain_text(text: str) -> str:
     return text.replace("\r\n", "\n").strip()
 
 
+@dataclass(frozen=True)
+class _Masked:
+    data: bytes
+    small: int  # 小さな字で書いたトークンの数
+    images: list[int]  # 画像のある、文字のページ
+    leftover: list[str]  # 全体のもれチェックで見つかった語のトークン
+    # もれチェック用のPDF。文字の層を重ねたページだけ、作りなおさずに文字の層を置き換えたもの
+    # （そのようなページがなければ None）
+    check: bytes | None
+
+
 def _mask(
     data: bytes,
     mappings: list[MappingEntry],
     config: PdfConfig,
     ocr_lines: dict[int, list[OcrLine]],
-) -> tuple[bytes, int, list[int], list[str]]:
+    layer_lines: dict[int, list[OcrLine]],
+) -> _Masked:
     with pymupdf.open(stream=data, filetype="pdf") as original:
         if original.needs_pass:
             raise FormatError("パスワードのかかったPDFは読めません。解除してから読みこんでください")
         # 非表示のレイヤーの文字も置き換えられるよう、すべて表示にして読みなおす
         if expose_layers(original):
             data = bytes(original.tobytes())
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
+    with (
+        pymupdf.open(stream=data, filetype="pdf") as doc,
+        pymupdf.open() as layers,
+        pymupdf.open() as check,
+    ):
         small = 0
         images = []
+        copied: dict[int, int] = {}  # ページの番号 → 写しの番号
         for index in range(doc.page_count):
-            if index in ocr_lines:
-                small += _redact_scanned_page(
-                    doc, index, ocr_lines[index], mappings, config.min_font_size
-                )
+            if index in layer_lines:
+                # 作りなおす前に写しをとり、文字のページと同じように文字の層を置き換える
+                layers.insert_pdf(doc, from_page=index, to_page=index)
+                copied[index] = layers.page_count - 1
+                _redact_text_page(layers[-1], mappings, config.min_font_size)
+            lines = ocr_lines.get(index, layer_lines.get(index))
+            if lines is not None:
+                small += _redact_scanned_page(doc, index, lines, mappings, config.min_font_size)
                 continue
             page = doc[index]
             if page.get_images():
                 images.append(index)
             small += _redact_text_page(page, mappings, config.min_font_size)
+        checked = None
+        if copied:
+            # ページの順番はそのままにする（ページをまたぐ語を、もれチェックで見つけるため）
+            for index in range(doc.page_count):
+                source, at = (layers, copied[index]) if index in copied else (doc, index)
+                check.insert_pdf(source, from_page=at, to_page=at)
+            sanitize(check)
+            checked = bytes(check.tobytes(garbage=4, deflate=True))
         sanitize(doc)
         out = bytes(doc.tobytes(garbage=4, deflate=True, clean=True))
     # 文字の読み取りでは見えない場所（構造の情報・ページの外の文字など）も調べる
     with pymupdf.open(stream=out, filetype="pdf") as saved:
         leftover = find_raw_leaks(saved, mappings)
-    return out, small, images, leftover
+    return _Masked(out, small, images, leftover, checked)
