@@ -27,6 +27,10 @@ def parse_number(text: str) -> ParsedNumber | None:
     # 先頭が 0 の番号（007 など）は数量ではない
     if m is None or re.match(r"0[0-9]", m["num"]):
         return None
+    # 小数点のあとが3けたのもの（9,999.000円・12.500円）は、OCR が3けたの区切りを「.」と
+    # 読みまちがえたのかもしれず、値が分からない（#14）
+    if re.search(r"\.[0-9]{3}(?![0-9])", m["num"]):
+        return None
     total = section = Decimal(0)
     current: Decimal | None = None
     for tok in re.findall(r"[0-9,.]+|[十百千万億兆]", m["num"]):
