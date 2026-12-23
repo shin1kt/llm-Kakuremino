@@ -1,0 +1,35 @@
+# 使いかたは README.md の「Docker で使う」を参照
+name: kakuremino
+
+services:
+  app:
+    build: .
+    init: true
+    ports:
+      # 127.0.0.1 を外すと、LAN のほかのPCから見えるようになるので注意
+      - "127.0.0.1:${KAKUREMINO_PORT:-8501}:8502"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: Asia/Tokyo
+      OLLAMA_PORT: ${OLLAMA_PORT:-11434}
+    volumes:
+      # 辞書・対応表・設定。docker compose down -v で消える
+      - data:/home/app/.kakuremino
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import http.client, sys
+          c = http.client.HTTPConnection("127.0.0.1", 8502, timeout=4)
+          c.request("GET", "/_stcore/health")
+          sys.exit(c.getresponse().status != 200)
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  data:

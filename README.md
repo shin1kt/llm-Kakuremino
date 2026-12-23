@@ -20,6 +20,46 @@
 - CPU だけでも動きますが、数十ページの文書で数分〜十数分かかります。
 - ディスクは、モデルに約5GB、アプリと依存パッケージに約1GBが必要です。
 
+### Docker で使う
+
+Docker と Ollama だけを入れれば使えます（uv・Python・Tesseract は要りません）。Ollama はコンテナに入れず、ホストのPCで動いているものを使います。
+
+1. [Docker](https://docs.docker.com/get-started/get-docker/)（Compose v2 つき）と [Ollama](https://ollama.com/download) を入れて、起動しておく
+2. 次のコマンドを実行する
+
+```bash
+git clone https://github.com/shin1kt/llm-Kakuremino.git
+cd llm-Kakuremino
+ollama pull qwen3:8b       # 検出に使うモデル（約5GB）
+docker compose up -d --build
+docker compose run --rm app kakuremino doctor   # 動作環境の確認
+```
+
+3. ブラウザで http://localhost:8501 を開く（このPCからだけ開けます）
+
+| したいこと | 方法 |
+|---|---|
+| 止める | `docker compose down` |
+| 更新する | `git pull` のあと `docker compose up -d --build` |
+| ポートを変える | `.env.example` を `.env` にコピーして書きかえ、`docker compose up -d`（既定のままなら `.env` は要りません） |
+| 設定を変える | `config.example.toml` を `config.toml` にコピーして編集し、`docker compose cp config.toml app:/home/app/.kakuremino/config.toml` のあと、画面を読みこみなおす。`ollama.host` は既定のままにする |
+
+辞書・対応表・設定は Docker のボリュームに入り、`docker compose down` では消えません。**`docker compose down -v` を実行すると対応表も消え、マスクした資料を元に戻せなくなります。** uv で入れた場合の `~/.kakuremino` とは別のものです。
+
+**Linux のホストでは、Ollama の設定が必要です。** Ollama は既定で `127.0.0.1` だけで待ち受けるので、コンテナから届きません。`sudo systemctl edit ollama` で次のように書き、`sudo systemctl restart ollama` を実行してください。
+
+```ini
+[Service]
+Environment="OLLAMA_HOST=172.17.0.1:11434"
+```
+
+- `172.17.0.1` は Docker のブリッジのアドレスです。`ip -4 addr show docker0` で確かめてください。
+- このあと、ホストで `ollama` コマンドを使うときは `OLLAMA_HOST=172.17.0.1:11434 ollama list` のように指定します。
+- `0.0.0.0` にすると LAN のほかのPCからも Ollama を使えるようになります。その場合は、ファイアウォールで外からの接続を止めてください。
+- ufw などのファイアウォールを使っているときは、Docker のネットワークから 11434 番への接続を許可してください。
+
+Docker を使わないときは、次の手順で入れます。
+
 ### 1. 必要なものを入れる
 
 | もの | 用途 | 入れかた |

@@ -26,3 +26,38 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest
+
+  docker:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: .env なしで起動する（Ollama も無い状態）
+        run: docker compose up -d --build --wait --wait-timeout 120
+      - name: 画面が 127.0.0.1 だけで開く
+        run: |
+          curl -fsS http://127.0.0.1:8501/_stcore/health
+          test "$(docker compose port app 8502)" = "127.0.0.1:8501"
+      - name: ホストの Ollama（代わりのサーバー）につながる
+        run: |
+          mkdir -p "$RUNNER_TEMP/ollama/api"
+          echo '{"models":[{"model":"qwen3:8b"}]}' > "$RUNNER_TEMP/ollama/api/tags"
+          python3 -m http.server 11434 --directory "$RUNNER_TEMP/ollama" &
+          sleep 2
+          docker compose run --rm app kakuremino doctor | tee doctor.txt
+          test "$(grep -c '\[OK\]' doctor.txt)" = 4
+      - name: 作り直してもデータが残り、.env でポートを変えられる
+        run: |
+          docker compose exec -T app sh -c 'echo ok > ~/.kakuremino/ci.txt'
+          docker compose down
+          echo KAKUREMINO_PORT=8600 > .env
+          docker compose up -d --wait --wait-timeout 120
+          curl -fsS http://127.0.0.1:8600/_stcore/health
+          docker compose exec -T app sh -c 'cat ~/.kakuremino/ci.txt'
+      - if: failure()
+        run: docker compose logs
