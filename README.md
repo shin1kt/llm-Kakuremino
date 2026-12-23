@@ -30,6 +30,7 @@
 Docker と Ollama だけを入れれば使えます（uv・Python・Tesseract は要りません）。Ollama はコンテナに入れず、ホストのPCで動いているものを使います。
 
 1. [Docker](https://docs.docker.com/get-started/get-docker/)（Compose v2 つき）と [Ollama](https://ollama.com/download) を入れて、起動しておく
+   - Linux で Docker Engine を使う場合は、28.0.0 以上にする（`docker version` で確認。古い版では、同じネットワークのほかのPCから画面に届くことがあります）。また、先に下の「[Linux で Docker Engine を使う場合](#linux-で-docker-engine-を使う場合)」の設定をする
 2. 次のコマンドを実行する
 
 ```bash
@@ -52,15 +53,18 @@ docker compose run --rm app kakuremino doctor   # 動作環境の確認
 
 辞書・対応表・設定は Docker のボリュームに入り、`docker compose down` では消えません。**`docker compose down -v` を実行すると対応表も消え、マスクした資料を元に戻せなくなります。** uv で入れた場合の `~/.kakuremino` とは別のものです。
 
-**Linux のホストでは、Ollama の設定が必要です。** Ollama は既定で `127.0.0.1` だけで待ち受けるので、コンテナから届きません。`sudo systemctl edit ollama` で次のように書き、`sudo systemctl restart ollama` を実行してください。
+#### Linux で Docker Engine を使う場合
+
+Ollama の設定が必要です（macOS・Windows では要りません）。Ollama は既定で `127.0.0.1` だけで待ち受けるので、コンテナから届きません。`sudo systemctl edit ollama` で次のように書き、`sudo systemctl restart ollama` を実行してください。
 
 ```ini
 [Service]
 Environment="OLLAMA_HOST=172.17.0.1:11434"
 ```
 
-- `172.17.0.1` は Docker のブリッジのアドレスです。`ip -4 addr show docker0` で確かめてください。
+- `172.17.0.1` は Docker のブリッジのアドレスです。`ip -4 addr show docker0` で確かめてください。`docker0` が無い場合（Docker Desktop for Linux など）は、この設定をしないでください（Ollama が起動できなくなります）。
 - このあと、ホストで `ollama` コマンドを使うときは `OLLAMA_HOST=172.17.0.1:11434 ollama list` のように指定します。
+- Ollama が `127.0.0.1` で待ち受けなくなるので、uv で入れたカクレミノからはつながらなくなります。uv で使うときは、この設定を元に戻してください。
 - `0.0.0.0` にすると LAN のほかのPCからも Ollama を使えるようになります。その場合は、ファイアウォールで外からの接続を止めてください。
 - ufw などのファイアウォールを使っているときは、Docker のネットワークから 11434 番への接続を許可してください。
 
@@ -115,6 +119,8 @@ VS Code の Dev Container でも開発できます（Ollama はホスト側で�
 
 アンインストールは、`llm-Kakuremino` のフォルダと `~/.kakuremino` を消し、必要なら `ollama rm qwen3:8b` でモデルを消します。
 
+Docker で使った場合は、フォルダを消す**前に**、その中で `docker compose down -v --rmi local` を実行します（辞書と対応表も消え、マスクした資料を元に戻せなくなります）。実行しないと、辞書や対応表が Docker のボリュームに残ります。
+
 ## 使いかた
 
 画面を起動して、ブラウザで http://localhost:8501 を開きます。
@@ -143,7 +149,15 @@ uv run kakuremino sessions list
 uv run kakuremino sessions delete <セッションID>
 ```
 
-Docker で使う場合は、`uv run kakuremino` を `docker compose run --rm -v "$PWD:/work" -w /work app kakuremino` に置きかえます（いまのフォルダのファイルを読み書きします。Linux で、自分のユーザーIDが1000でないときは、出力先のフォルダに書きこめないことがあります）。
+Docker で使う場合は、資料のあるフォルダに移動して、`uv run kakuremino` を次のように置きかえます（`~/llm-Kakuremino` は clone した場所に合わせます）。
+
+```bash
+docker compose -f ~/llm-Kakuremino/compose.yaml run --rm -v "${PWD}:/work" -w /work app kakuremino mask input.md --out masked.md
+```
+
+- 読み書きできるのは、いまのフォルダの中のファイルだけです。実資料を `llm-Kakuremino` の中に置くときは、まちがってコミットしないよう、git 管理外の `private/` に入れてください。
+- 環境変数は `run --rm -e KAKUREMINO_DEBUG=1 …` のように `-e` で渡します。
+- Linux で、自分のユーザーIDが1000でないときは、出力先のフォルダに書きこめないことがあります。
 
 思わぬエラーで止まったときは、原文がもれないよう、エラーの種類だけを表示します。詳しい内容が必要なときは、環境変数 `KAKUREMINO_DEBUG=1` を付けてコマンドを実行してください（原文を含むことがあるので、人に見せるときは注意してください）。
 

@@ -1,10 +1,10 @@
 # カクレミノを使うためのイメージ（docker compose から使う。開発用は .devcontainer/）
 FROM python:3.12-slim-bookworm
 
-# OCR（Tesseract 日本語）、日本語フォント、中継用の socat
+# OCR（Tesseract 日本語）、中継用の socat
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      socat fonts-noto-cjk \
+      socat \
       tesseract-ocr tesseract-ocr-jpn tesseract-ocr-jpn-vert \
  && rm -rf /var/lib/apt/lists/*
 

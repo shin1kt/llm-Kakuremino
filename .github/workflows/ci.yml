@@ -59,5 +59,19 @@ jobs:
           docker compose up -d --wait --wait-timeout 120
           curl -fsS http://127.0.0.1:8600/_stcore/health
           docker compose exec -T app sh -c 'cat ~/.kakuremino/ci.txt'
+      - name: 画面の WebSocket が、中継ごしにつながる
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 --http1.1 \
+            -H 'Origin: http://localhost:8600' -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+            http://127.0.0.1:8600/_stcore/stream || true)
+          test "$code" = 101
+      - name: スキャンPDFを OCR して、マスク済みPDFを作れる（README のコマンドの形で）
+        working-directory: samples/新商品一式
+        run: |
+          docker compose -f "$GITHUB_WORKSPACE/compose.yaml" run --rm -T -e PW=ci \
+            -v "${PWD}:/work" -w /work app \
+            kakuremino mask 05_見積書_くらしの架空市場_スキャン.pdf --no-llm --yes \
+            --session-pass-env PW --out /tmp/masked.md --file-out /tmp/masked.pdf
       - if: failure()
         run: docker compose logs
