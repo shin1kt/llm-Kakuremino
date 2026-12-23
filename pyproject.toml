@@ -37,6 +37,10 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 # 日本語の文章で使う全角記号を誤字扱いしない
 ignore = ["RUF001", "RUF002", "RUF003"]
 
+[tool.ruff.lint.per-file-ignores]
+# 日本語の長い文章や表をそのまま書いた、サンプル資料の生成スクリプト
+"samples/make_product_set.py" = ["E501"]
+
 [tool.mypy]
 strict = true
 files = ["src", "tests"]
