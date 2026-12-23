@@ -14,6 +14,11 @@
 
 ## セットアップ
 
+入れかたは2つあります。どちらでも、同じ画面が使えます。
+
+- **[Docker で使う](#docker-で使う)**：入れるものは Docker と Ollama だけ。ほかのPCで使いはじめるときは、こちらがかんたんです。
+- **uv で入れる**：[1. 必要なものを入れる](#1-必要なものを入れる) から進みます。開発するときや、コマンドで使うことが多いときに向いています。
+
 ### 推奨スペック
 
 - 既定のモデル（`qwen3:8b`、8B）なら、VRAM 8GB 以上の GPU、またはメモリ16GB以上の Apple Silicon Mac。
@@ -39,6 +44,7 @@ docker compose run --rm app kakuremino doctor   # 動作環境の確認
 
 | したいこと | 方法 |
 |---|---|
+| 起動する（2回目から） | `docker compose up -d` |
 | 止める | `docker compose down` |
 | 更新する | `git pull` のあと `docker compose up -d --build` |
 | ポートを変える | `.env.example` を `.env` にコピーして書きかえ、`docker compose up -d`（既定のままなら `.env` は要りません） |
@@ -58,9 +64,9 @@ Environment="OLLAMA_HOST=172.17.0.1:11434"
 - `0.0.0.0` にすると LAN のほかのPCからも Ollama を使えるようになります。その場合は、ファイアウォールで外からの接続を止めてください。
 - ufw などのファイアウォールを使っているときは、Docker のネットワークから 11434 番への接続を許可してください。
 
-Docker を使わないときは、次の手順で入れます。
-
 ### 1. 必要なものを入れる
+
+ここからは、uv で入れるときの手順です。
 
 | もの | 用途 | 入れかた |
 |---|---|---|
@@ -111,8 +117,11 @@ VS Code の Dev Container でも開発できます（Ollama はホスト側で�
 
 ## 使いかた
 
+画面を起動して、ブラウザで http://localhost:8501 を開きます。
+
 ```bash
-uv run kakuremino ui       # 画面を起動する（http://127.0.0.1:8501）
+docker compose up -d       # Docker で使う場合
+uv run kakuremino ui       # uv で入れた場合
 ```
 
 1. **マスク**：資料を貼り付けるか、ファイル（.txt / .md / .pdf / .docx / .xlsx / .pptx）を読みこんで「かくす言葉をさがす」→ 結果を確かめて「ミノをかぶせる」→ コピーしてクラウドAIへ（PDF・Office ファイルは、マスク済みファイルもダウンロードできます）
@@ -133,6 +142,8 @@ uv run kakuremino restore reply.xlsx --session <セッションID> --out restore
 uv run kakuremino sessions list
 uv run kakuremino sessions delete <セッションID>
 ```
+
+Docker で使う場合は、`uv run kakuremino` を `docker compose run --rm -v "$PWD:/work" -w /work app kakuremino` に置きかえます（いまのフォルダのファイルを読み書きします。Linux で、自分のユーザーIDが1000でないときは、出力先のフォルダに書きこめないことがあります）。
 
 思わぬエラーで止まったときは、原文がもれないよう、エラーの種類だけを表示します。詳しい内容が必要なときは、環境変数 `KAKUREMINO_DEBUG=1` を付けてコマンドを実行してください（原文を含むことがあるので、人に見せるときは注意してください）。
 
