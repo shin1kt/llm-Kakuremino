@@ -1,0 +1,12 @@
+# イメージに入れるものだけを書く（実資料や秘密情報が入らないように）
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src
+!docker
+**/__pycache__
+**/.DS_Store
+**/.env
+**/.env.*

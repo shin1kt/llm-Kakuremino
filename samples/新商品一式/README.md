@@ -25,14 +25,17 @@
 ## 試しかた
 
 ```bash
-uv run kakuremino ui
+docker compose up -d       # Docker で使う場合
+uv run kakuremino ui       # uv で入れた場合
 ```
+
+ブラウザで http://localhost:8501 を開きます。
 
 「マスク」タブでファイルを読みこみ、「かくす言葉をさがす」→「ミノをかぶせる」。
 開発コード「月白」や商品名「LUNA」は、ふつうの言葉なので LLM が見落としがちです。
 `辞書の例.csv` の語を「辞書・設定」タブの辞書に入れると、確実にマスクできます。
 
-コマンドでは、たとえば次のようにします。
+コマンドでは、たとえば次のようにします（Docker で使う場合の書きかたは [README](../../README.md#使いかた) を参照）。
 
 ```bash
 uv run kakuremino mask samples/新商品一式/03_商品社内企画書.docx --out masked.md --file-out masked.docx
